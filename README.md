@@ -4,12 +4,14 @@ Self-hosted **Movie Night Picker** & **Physical Disc Release Tracker** for [Rada
 
 ## Features
 
-### 🍿 Movie Night Picker
-- **Interactive Concierge Chat:** Have a multi-turn conversation with an AI agent grounded in your entire Radarr library — ask for vibes, follow up on specific picks (*"which of those has the best Dolby Atmos mix?"*, *"something shorter"*), or query Radarr metadata like **download date / file age**, **IMDb / Metacritic / Rotten Tomatoes scores**, **4K HDR / Dolby Atmos / DTS:X specs**, and **file size**.
-- **5 or 10 Picks:** Toggle between 5 or 10 recommendations, plus **Quick Match / Shuffle** for instant zero-LLM filtering.
+### 🍿 Movie Night Picker & Discovery
+- **3-Way Scope Toggle:** Choose between **🏠 My Library** (only downloaded movies), **✨ Library + Discover** (a blend of matches you already own + outside movies you can add to Radarr), or **🔭 Discover New** (strictly movies outside your Radarr library and watched history).
+- **1-Click Add to Radarr:** Outside discoveries are verified live via Radarr's lookup API (official posters, IMDb/TMDB metadata, ratings) and include a 1-click **+ Add to Radarr** button using your Settings defaults—plus an inline **⚙** override for custom Root Folder, Quality Profile, or immediate search.
+- **Interactive Concierge Chat:** Have a multi-turn conversation with an AI agent grounded in your Radarr library and wider cinema — ask for vibes, reference movies you love (*"gritty westerns like Hostiles, 3:10 to Yuma, and Bone Tomahawk"*), or query Radarr metadata like **download date / file age**, **IMDb / Metacritic / Rotten Tomatoes scores**, **4K HDR / Dolby Atmos / DTS:X specs**, and **file size**.
+- **5 or 10 Picks:** Toggle between 5 or 10 recommendations, plus **Quick Match / Shuffle** for instant zero-LLM library filtering.
 - **Smart Filters:** Filter by availability (excludes `wait-for-disk` by default), duration (`< 1:40`, `< 2:00`, `< 2:30`, `< 3:00`, `> 3:00`), era, and genres, with warnings if active filters hide strong matches.
-- **Watched & Skip Tracking:** Mark movies watched (or bulk-import an IMDb watched CSV) and skip movies for tonight.
-- **Quick Links & File Details:** Every card displays filename, file size, quality, HDR/audio specs, and download date. Click any movie to open it directly in Radarr, or click **IMDb ↗** to open its IMDb page.
+- **Personal Taste Profile & 1–10 Ratings:** Rate movies 1–10 as you mark them watched (on both Library and Discover cards), or bulk-import a rated CSV (`Title, Year, Rating` or IMDb Ratings export). Your ratings personalize future picks and automatically hide watched films—with a one-click toggle to turn off when picking for guests.
+- **Quick Links & File Details:** Library cards show filename, file size, quality, HDR/audio specs, and download date. Click any library movie to open it in Radarr, or click **IMDb ↗** on any card.
 
 ### 💿 Disc Release Tracker
 - **Two-Stage Release Evaluation:** Checks recent non-disc downloads (and movies tagged `wait-for-disk` / `check-physical`) using free deterministic rules first, then public web search + LLM reasoning to decide whether to wait for an upcoming 4K/Blu-ray disc (`wait-for-disk`) or watch now (`ready-physical`).

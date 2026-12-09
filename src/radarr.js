@@ -214,11 +214,138 @@ async function syncVerdictTags(baseUrl, apiKey, items, tagConfig) {
   };
 }
 
+async function getRootFolders(baseUrl, apiKey) {
+  const rows = await radarrFetch(baseUrl, apiKey, '/rootfolder', { timeoutMs: 10000 });
+  return (rows || []).map((r) => ({
+    id: r.id,
+    path: r.path,
+    freeSpaceGB: r.freeSpace ? Number((r.freeSpace / (1024 ** 3)).toFixed(0)) : null
+  }));
+}
+
+async function getQualityProfiles(baseUrl, apiKey) {
+  const rows = await radarrFetch(baseUrl, apiKey, '/qualityprofile', { timeoutMs: 10000 });
+  return (rows || []).map((q) => ({
+    id: q.id,
+    name: q.name
+  }));
+}
+
+function normalizeLookupMovie(m) {
+  const posterObj = (m.images || []).find((img) => img.coverType === 'poster');
+  const imdbRating = m.ratings?.imdb?.value || null;
+  const imdbVotes = m.ratings?.imdb?.votes || 0;
+  const tmdbRating = m.ratings?.tmdb?.value || null;
+  const tmdbVotes = m.ratings?.tmdb?.votes || 0;
+  const rtRating = m.ratings?.rottenTomatoes?.value || null;
+  const metacritic = m.ratings?.metacritic?.value || null;
+
+  return {
+    id: m.id || null,
+    tmdbId: m.tmdbId || null,
+    imdbId: m.imdbId || null,
+    title: m.title,
+    titleSlug: m.titleSlug || (m.tmdbId ? String(m.tmdbId) : null),
+    year: m.year || null,
+    runtime: m.runtime || 0,
+    genres: m.genres || [],
+    overview: m.overview || '',
+    studio: m.studio || '',
+    certification: m.certification || '',
+    originalLanguage: m.originalLanguage?.name || '',
+    imdbRating,
+    imdbVotes,
+    tmdbRating,
+    tmdbVotes,
+    rtRating,
+    metacritic,
+    rating: imdbRating || tmdbRating || null,
+    posterUrl: m.remotePoster || posterObj?.remoteUrl || null,
+    hasFile: Boolean(m.hasFile),
+    inRadarr: Boolean(m.id && m.id > 0),
+    quality: null,
+    fileName: '',
+    sizeOnDisk: 0,
+    sizeGB: 0,
+    tags: []
+  };
+}
+
+async function lookupMovie(baseUrl, apiKey, term) {
+  const rows = await radarrFetch(baseUrl, apiKey, `/movie/lookup?term=${encodeURIComponent(term)}`, {
+    timeoutMs: 12000
+  });
+  return Array.isArray(rows) ? rows.map(normalizeLookupMovie) : [];
+}
+
+async function lookupMovieByTmdbId(baseUrl, apiKey, tmdbId) {
+  const raw = await radarrFetch(baseUrl, apiKey, `/movie/lookup/tmdb?tmdbId=${encodeURIComponent(tmdbId)}`, {
+    timeoutMs: 12000
+  });
+  return raw;
+}
+
+async function addMovie(baseUrl, apiKey, opts) {
+  const tmdbId = Number(opts.tmdbId);
+  if (!tmdbId) throw new Error('tmdbId is required to add a movie to Radarr.');
+
+  const [lookupRaw, rootFolders, qualityProfiles] = await Promise.all([
+    lookupMovieByTmdbId(baseUrl, apiKey, tmdbId),
+    getRootFolders(baseUrl, apiKey),
+    getQualityProfiles(baseUrl, apiKey)
+  ]);
+
+  if (!lookupRaw || !lookupRaw.tmdbId) {
+    throw new Error(`Could not resolve TMDB ID ${tmdbId} via Radarr lookup.`);
+  }
+
+  const rootFolderPath =
+    opts.rootFolderPath ||
+    rootFolders.find((r) => /movies/i.test(r.path))?.path ||
+    rootFolders[0]?.path;
+  if (!rootFolderPath) {
+    throw new Error('No Radarr root folder configured.');
+  }
+
+  const qualityProfileId =
+    Number(opts.qualityProfileId) ||
+    qualityProfiles.find((q) => /ultra-hd|1080/i.test(q.name))?.id ||
+    qualityProfiles[0]?.id;
+  if (!qualityProfileId) {
+    throw new Error('No Radarr quality profile configured.');
+  }
+
+  const payload = {
+    ...lookupRaw,
+    qualityProfileId,
+    rootFolderPath,
+    monitored: opts.monitored !== false,
+    minimumAvailability: opts.minimumAvailability || 'announced',
+    addOptions: {
+      searchForMovie: opts.searchForMovie !== false
+    }
+  };
+  delete payload.id;
+
+  const created = await radarrFetch(baseUrl, apiKey, '/movie', {
+    method: 'POST',
+    body: payload,
+    timeoutMs: 20000
+  });
+  invalidateCache();
+  return normalizeMovie(created, {});
+}
+
 module.exports = {
   testConnection,
   getTags,
   ensureTag,
   getMovies,
+  getRootFolders,
+  getQualityProfiles,
+  lookupMovie,
+  lookupMovieByTmdbId,
+  addMovie,
   invalidateCache,
   syncVerdictTags
 };

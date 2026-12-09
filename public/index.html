@@ -38,20 +38,33 @@
         <div class="chat-header">
           <div>
             <span class="chat-title">💬 Movie Concierge Chat</span>
-            <span class="muted small" style="margin-left:8px;">Chat interactively in the context of your Radarr library</span>
+            <span class="muted small" style="margin-left:8px;">Pick from your library or discover new movies to add to Radarr</span>
           </div>
           <div class="chat-header-actions">
+            <label class="checkbox-inline" title="Use your 1–10 ratings and watched history to personalize recommendations">
+              <input type="checkbox" id="chk-use-taste" checked />
+              <span id="taste-toggle-label">★ Use my ratings</span>
+            </label>
             <button type="button" id="btn-new-chat" class="btn btn-secondary btn-sm hidden">🗑 New Chat</button>
           </div>
+        </div>
+
+        <div class="scope-bar">
+          <div class="chip-row" id="scope-chips">
+            <button type="button" class="chip active" data-scope="library">🏠 My Library</button>
+            <button type="button" class="chip" data-scope="mixed">✨ Library + Discover</button>
+            <button type="button" class="chip" data-scope="discover">🔭 Discover New</button>
+          </div>
+          <span id="scope-hint" class="muted small">Recommends movies ready in your Radarr library</span>
         </div>
 
         <div id="chat-thread" class="chat-thread">
           <div class="chat-empty">
             <div class="muted small">Ask for recommendations, refine results in follow-ups (<em>"something shorter"</em>, <em>"which of those has the best sound?"</em>, <em>"keep #1 and swap the rest"</em>), or try a starter:</div>
             <div class="starter-chips">
+              <button type="button" class="chip starter-chip" data-scope="mixed" data-prompt="Gritty westerns like Hostiles, 3:10 to Yuma, and Bone Tomahawk">Westerns like Hostiles &amp; 3:10 to Yuma</button>
               <button type="button" class="chip starter-chip" data-prompt="Blockbuster sci-fi with great visuals">Blockbuster sci-fi</button>
               <button type="button" class="chip starter-chip" data-prompt="Demo-worthy home theater sound design">Demo-worthy sound design</button>
-              <button type="button" class="chip starter-chip" data-prompt="Tense, gripping thriller I won't want to pause">Tense thriller</button>
               <button type="button" class="chip starter-chip" data-prompt="What are the best 90s classics in my library?">Best 90s classics</button>
             </div>
           </div>
@@ -307,6 +320,27 @@
               <input type="text" id="set-tag_check" />
             </div>
           </div>
+
+          <div class="sub-box">
+            <div class="field-header" style="margin-bottom:8px;">
+              <strong class="small">Default Add-to-Radarr Settings (for Discover)</strong>
+              <button type="button" id="btn-load-radarr-opts" class="btn btn-secondary btn-sm">Refresh Options</button>
+            </div>
+            <div class="two-col">
+              <div class="field">
+                <label>Default Root Folder</label>
+                <select id="set-radarr_root_folder"></select>
+              </div>
+              <div class="field">
+                <label>Default Quality Profile</label>
+                <select id="set-radarr_quality_profile_id"></select>
+              </div>
+            </div>
+            <label class="checkbox-inline" style="margin-top:6px;">
+              <input type="checkbox" id="set-radarr_search_on_add" />
+              Start Radarr search immediately when adding discovered movies
+            </label>
+          </div>
         </div>
 
         <div class="card">
@@ -360,15 +394,22 @@
         </div>
 
         <div class="card">
-          <h2>📋 Optional: Import IMDb Watched CSV</h2>
+          <h2>⭐ Watched History &amp; Taste Profile</h2>
           <p class="muted small">
-            Optional — only needed if you ever want to bulk-hide already-watched IMDb movies from the Movie Night Picker.
+            Rate movies 1–10 as you mark them watched in the Picker, or upload a CSV (IMDb Ratings export or a simple <code>Title, Year, Rating</code> CSV). Rated movies personalize AI picks and hide watched films automatically.
           </p>
           <div class="input-row">
-            <input type="file" id="imdb-file" accept=".csv,.html,.txt" />
-            <button type="button" id="btn-import-imdb" class="btn btn-secondary btn-sm">Import</button>
+            <input type="file" id="imdb-file" accept=".csv,.txt" />
+            <button type="button" id="btn-import-imdb" class="btn btn-secondary btn-sm">Import CSV</button>
           </div>
           <div id="imdb-import-status" class="muted small" style="margin-top: 6px;"></div>
+
+          <div class="taste-list-header">
+            <strong class="small">Your Watched &amp; Rated Movies <span id="taste-list-count" class="muted"></span></strong>
+          </div>
+          <div id="taste-list" class="taste-list">
+            <p class="muted small">No watched or rated movies yet.</p>
+          </div>
         </div>
 
         <div class="save-bar">

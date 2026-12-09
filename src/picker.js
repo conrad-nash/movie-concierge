@@ -796,11 +796,165 @@ function getIntentDrivenMovies(pool, queryText, limit = 15) {
   return results;
 }
 
+function normalizeTitleKey(t) {
+  return String(t || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function buildWatchedMatcher(watchedRows, tasteRows) {
+  const radarrIds = new Set();
+  const tmdbIds = new Set();
+  const imdbIds = new Set();
+  const titleYears = new Set();
+  const titlesOnly = new Set();
+
+  for (const r of watchedRows || []) {
+    if (r.radarr_id) radarrIds.add(Number(r.radarr_id));
+    if (r.imdb_id) imdbIds.add(String(r.imdb_id).toLowerCase());
+  }
+  for (const t of tasteRows || []) {
+    if (t.radarr_id) radarrIds.add(Number(t.radarr_id));
+    if (t.tmdb_id) tmdbIds.add(Number(t.tmdb_id));
+    if (t.imdb_id) imdbIds.add(String(t.imdb_id).toLowerCase());
+    const tk = normalizeTitleKey(t.title);
+    if (tk) {
+      if (t.year) titleYears.add(`${tk}|${t.year}`);
+      else titlesOnly.add(tk);
+    }
+  }
+
+  return {
+    radarrIds,
+    isWatched(m) {
+      if (!m) return false;
+      if (m.id && radarrIds.has(Number(m.id))) return true;
+      if (m.tmdbId && tmdbIds.has(Number(m.tmdbId))) return true;
+      if (m.imdbId && imdbIds.has(String(m.imdbId).toLowerCase())) return true;
+      const tk = normalizeTitleKey(m.title);
+      if (tk && m.year && titleYears.has(`${tk}|${m.year}`)) return true;
+      if (tk && titlesOnly.has(tk)) return true;
+      return false;
+    }
+  };
+}
+
+function buildTasteProfileContext(tasteRows) {
+  if (!Array.isArray(tasteRows) || tasteRows.length === 0) return '';
+  const loved = tasteRows.filter((r) => Number(r.user_rating || 0) >= 8).slice(0, 40);
+  const liked = tasteRows.filter((r) => {
+    const v = Number(r.user_rating || 0);
+    return v >= 6 && v <= 7;
+  }).slice(0, 20);
+  const disliked = tasteRows.filter((r) => {
+    const v = Number(r.user_rating || 0);
+    return v >= 1 && v <= 4;
+  }).slice(0, 15);
+  const watchedList = tasteRows.slice(0, 80);
+
+  const fmt = (arr, withRating = true) =>
+    arr
+      .map((r) => `${r.title}${r.year ? ` (${r.year})` : ''}${withRating && r.user_rating ? ` [${r.user_rating}/10]` : ''}`)
+      .join(', ');
+
+  const lines = ['USER TASTE PROFILE & WATCHED HISTORY (use to tailor tone/style, and DO NOT recommend already-watched movies unless explicitly asked for rewatches):'];
+  if (loved.length) lines.push(`- Favorites (8-10/10): ${fmt(loved, true)}`);
+  if (liked.length) lines.push(`- Liked (6-7/10): ${fmt(liked, true)}`);
+  if (disliked.length) lines.push(`- Disliked (1-4/10 — avoid similar style): ${fmt(disliked, true)}`);
+  lines.push(`- Already watched (${tasteRows.length} total — exclude from new recommendations): ${fmt(watchedList, false)}`);
+  return lines.join('\n');
+}
+
+async function resolveDiscoverPick(item, settings, radarrByTmdb, radarrByImdb, radarrByTitleYear, watchedMatcher, scope) {
+  const rawTitle = String(item?.title || '').trim();
+  const rawYear = item?.year ? Number(item.year) : null;
+  if (!rawTitle) return null;
+
+  const tk = normalizeTitleKey(rawTitle);
+  const exactExisting =
+    (rawYear && radarrByTitleYear.get(`${tk}|${rawYear}`)) ||
+    radarrByTitleYear.get(`${tk}|*`);
+
+  // If the LLM suggested a movie the user already owns as "discover", handle cleanly
+  if (exactExisting) {
+    if (scope === 'discover') return null; // Discover-only excludes owned movies
+    if (watchedMatcher.isWatched(exactExisting)) return null;
+    return {
+      source: 'library',
+      movie: { ...exactExisting, inLibrary: true, inRadarr: true },
+      pitch: String(item.pitch || item.reason || cleanSnippet(exactExisting.overview, 200))
+        .replace(/^\s*\d+\s*[-.)]\s*/, '')
+        .trim()
+    };
+  }
+
+  // Resolve metadata & poster via Radarr's built-in TMDB lookup API
+  try {
+    const query = rawYear ? `${rawTitle} ${rawYear}` : rawTitle;
+    let results = await radarr.lookupMovie(settings.radarr_url, settings.radarr_api_key, query);
+    if (!results.length && rawYear) {
+      results = await radarr.lookupMovie(settings.radarr_url, settings.radarr_api_key, rawTitle);
+    }
+    if (!results.length) return null;
+
+    // Pick best match by year + normalized title
+    let match = results.find(
+      (r) => normalizeTitleKey(r.title) === tk && (!rawYear || Math.abs((r.year || 0) - rawYear) <= 1)
+    );
+    if (!match && rawYear) {
+      match = results.find((r) => Math.abs((r.year || 0) - rawYear) <= 1);
+    }
+    if (!match) match = results[0];
+
+    // Check again against full Radarr library by verified TMDB / IMDb ID
+    const owned =
+      (match.tmdbId && radarrByTmdb.get(Number(match.tmdbId))) ||
+      (match.imdbId && radarrByImdb.get(String(match.imdbId).toLowerCase()));
+
+    if (owned) {
+      if (scope === 'discover') return null;
+      if (watchedMatcher.isWatched(owned)) return null;
+      return {
+        source: 'library',
+        movie: { ...owned, inLibrary: Boolean(owned.hasFile), inRadarr: true },
+        pitch: String(item.pitch || item.reason || cleanSnippet(owned.overview, 200))
+          .replace(/^\s*\d+\s*[-.)]\s*/, '')
+          .trim()
+      };
+    }
+
+    if (watchedMatcher.isWatched(match)) return null;
+
+    return {
+      source: 'discover',
+      movie: {
+        ...match,
+        inLibrary: false,
+        inRadarr: false
+      },
+      pitch: String(item.pitch || item.reason || cleanSnippet(match.overview, 200))
+        .replace(/^\s*\d+\s*[-.)]\s*/, '')
+        .trim()
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function chatWithConcierge(params = {}) {
   const settings = db.getSettings();
   const movies = await radarr.getMovies(settings.radarr_url, settings.radarr_api_key, false);
   const watchedRows = db.getWatchedIds();
-  const watchedSet = new Set(watchedRows.map((r) => r.radarr_id));
+  const tasteRows = db.getTasteHistory();
+  const watchedMatcher = buildWatchedMatcher(watchedRows, tasteRows);
+  const watchedSet = watchedMatcher.radarrIds;
+
+  const scope = ['library', 'mixed', 'discover'].includes(String(params.scope || '').toLowerCase())
+    ? String(params.scope).toLowerCase()
+    : 'library';
+  const useTasteProfile = params.useTasteProfile !== false;
+  const hideWatched = params.hideWatched !== false;
 
   const rawMessages = Array.isArray(params.messages) ? params.messages : [];
   const cleanedMessages = rawMessages
@@ -814,19 +968,41 @@ async function chatWithConcierge(params = {}) {
   if (cleanedMessages.length === 0) {
     cleanedMessages.push({
       role: 'user',
-      content: String(params.mood || 'Give me a standout, varied shortlist of great movies from my library for tonight!').trim()
+      content: String(
+        params.mood ||
+          (scope === 'discover'
+            ? 'Recommend standout movies I do not own yet based on my taste.'
+            : 'Give me a standout, varied shortlist of great movies for tonight!')
+      ).trim()
     });
   }
 
   const latestUserMsg =
     [...cleanedMessages].reverse().find((m) => m.role === 'user')?.content || '';
 
-  const pool = filterMovies(movies, params, watchedSet, settings);
+  const pool = filterMovies(movies, params, watchedSet, settings).filter((m) =>
+    hideWatched ? !watchedMatcher.isWatched(m) : true
+  );
   const count = Math.min(Math.max(Number(params.count || 5), 1), 10);
   const currentPickIds = new Set((params.currentPickIds || []).map(Number).filter(Boolean));
+  const currentPicksMeta = Array.isArray(params.currentPicks) ? params.currentPicks : [];
   const moviesByIdAll = new Map(movies.map((m) => [m.id, m]));
 
-  // Check if strong matches for the latest message are hidden by active filters
+  // Lookup maps for Radarr library deduplication during Discovery
+  const radarrByTmdb = new Map();
+  const radarrByImdb = new Map();
+  const radarrByTitleYear = new Map();
+  for (const m of movies) {
+    if (m.tmdbId) radarrByTmdb.set(Number(m.tmdbId), m);
+    if (m.imdbId) radarrByImdb.set(String(m.imdbId).toLowerCase(), m);
+    const tk = normalizeTitleKey(m.title);
+    if (tk) {
+      if (m.year) radarrByTitleYear.set(`${tk}|${m.year}`, m);
+      if (!radarrByTitleYear.has(`${tk}|*`)) radarrByTitleYear.set(`${tk}|*`, m);
+    }
+  }
+
+  // Check if strong matches for the latest message are hidden by active filters (relevant in library/mixed)
   let hiddenByFilters = [];
   const hasNarrowFilters =
     (params.genres && params.genres.length > 0) ||
@@ -837,7 +1013,7 @@ async function chatWithConcierge(params = {}) {
     params.availability === 'ready-physical' ||
     params.availability === 'wait-for-disk';
 
-  if (latestUserMsg && hasNarrowFilters) {
+  if (scope !== 'discover' && latestUserMsg && hasNarrowFilters) {
     const broaderPool = filterMovies(
       movies,
       { availability: 'ready', hideWatched: params.hideWatched, excludeIds: params.excludeIds },
@@ -852,23 +1028,24 @@ async function chatWithConcierge(params = {}) {
       .map((s) => ({ id: s.movie.id, title: s.movie.title, year: s.movie.year }));
   }
 
-  if (pool.length === 0) {
+  if (scope === 'library' && pool.length === 0) {
     const hint = hiddenByFilters.length
       ? ` I did spot matches outside your active filters: ${hiddenByFilters.map((m) => `${m.title} (${m.year || '?'})`).join(', ')}.`
       : '';
     return {
       mode: 'chat',
+      scope,
       totalMatching: 0,
       hiddenByFilters,
       provider: null,
       model: null,
-      reply: `No movies in your Radarr library match your current filters.${hint} Try widening your genre, duration, or era filter!`,
+      reply: `No movies in your Radarr library match your current filters.${hint} Try widening your genre, duration, or era filter — or switch to "Library + Discover"!`,
       updatePicks: false,
       picks: []
     };
   }
 
-  const scored = latestUserMsg ? scorePoolByQuery(pool, latestUserMsg) : null;
+  const scored = latestUserMsg && pool.length > 0 ? scorePoolByQuery(pool, latestUserMsg) : null;
   const provider = (settings.llm_provider || 'ollama').toLowerCase();
   const isLargeContextProvider =
     provider === 'gemini' || /:cloud\b|gemini/i.test(settings.ollama_model || '');
@@ -878,6 +1055,7 @@ async function chatWithConcierge(params = {}) {
     .filter(Boolean);
 
   const filterSummary = [
+    `Scope: ${scope === 'mixed' ? 'Library + Discover New' : scope === 'discover' ? 'Discover New Only (outside library)' : 'My Library Only'}`,
     `Availability: ${params.availability || 'ready'}`,
     `Genres: ${params.genres?.length ? params.genres.join(', ') : 'Any'}`,
     `Duration: ${params.minRuntime ? `${params.minRuntime}m+` : '0m'} to ${params.maxRuntime ? `${params.maxRuntime}m` : 'any'}`,
@@ -885,106 +1063,144 @@ async function chatWithConcierge(params = {}) {
     `Requested pick count: ${count}`
   ].join(' | ');
 
-  let candidateList;
-  let libraryContextBlock;
-  const intentMovies = getIntentDrivenMovies(pool, latestUserMsg, Math.max(12, count + 2));
-  const libraryInsights = buildLibraryInsights(pool);
+  const tasteContext = useTasteProfile ? buildTasteProfileContext(tasteRows) : '';
 
-  if (isLargeContextProvider) {
-    const positiveMatches = scored ? scored.filter((s) => s.score > 0).map((s) => s.movie) : [];
-    const priorityIds = new Set([...intentMovies, ...positiveMatches].map((m) => m.id));
-    const restSorted = pool
-      .filter((m) => !priorityIds.has(m.id))
-      .sort((a, b) => (b.imdbVotes || 0) - (a.imdbVotes || 0) || (b.rating || 0) - (a.rating || 0));
+  let candidateList = [];
+  let libraryContextBlock = '';
 
-    const dedupPriority = [];
-    const seenPri = new Set();
-    for (const m of [...intentMovies, ...positiveMatches]) {
-      if (!seenPri.has(m.id)) {
-        seenPri.add(m.id);
-        dedupPriority.push(m);
-      }
-    }
-
-    candidateList = [...dedupPriority, ...restSorted].slice(0, 1500);
-    const detailedList = [];
-    const detailedIds = new Set();
-    for (const m of [...currentMovies, ...intentMovies.slice(0, 15), ...positiveMatches.slice(0, 18)]) {
-      if (!detailedIds.has(m.id)) {
-        detailedIds.add(m.id);
-        detailedList.push(m);
-      }
-    }
-
-    const detailedLines = detailedList.map(formatMovieDetailed);
-    const compactLines = candidateList.filter((m) => !detailedIds.has(m.id)).map(formatMovieCompact);
-
-    libraryContextBlock = `${libraryInsights}\n\n${
-      detailedLines.length > 0
-        ? `Detailed synopses (currently shown picks & top matches):\n${detailedLines.join('\n')}\n\n`
-        : ''
-    }Full matching Radarr library (${candidateList.length} movies — format: ID | Title (Year) | Runtime | Genres | Ratings | Quality | Size | Video/Audio | DL=File Download Date | Added=Radarr Added Date | Lang (non-English) | Cert | Tags):\n${compactLines.join('\n')}`;
+  if (scope === 'discover') {
+    // Provide a compact list of owned movies so the LLM never wastes slots suggesting movies the user already owns
+    const ownedLines = movies.map((m) => `${m.title} (${m.year || '?'})`);
+    libraryContextBlock = `MOVIES ALREADY IN USER'S RADARR LIBRARY (${ownedLines.length} titles — DO NOT recommend any of these in Discover mode):\n${ownedLines.slice(0, isLargeContextProvider ? 1500 : 250).join(', ')}`;
   } else {
-    const ollamaLimit = Math.max(12, count + 4);
-    const positiveMatches = scored ? scored.filter((s) => s.score > 0).map((s) => s.movie) : [];
-    const combined = [...currentMovies, ...intentMovies, ...positiveMatches];
-    const dedup = [];
-    const seen = new Set();
-    for (const m of combined) {
-      if (!seen.has(m.id)) {
-        seen.add(m.id);
-        dedup.push(m);
-      }
-    }
-    if (dedup.length < ollamaLimit) {
-      const rest = pool
-        .filter((m) => !seen.has(m.id))
+    const intentMovies = getIntentDrivenMovies(pool, latestUserMsg, Math.max(12, count + 2));
+    const libraryInsights = buildLibraryInsights(pool);
+
+    if (isLargeContextProvider) {
+      const positiveMatches = scored ? scored.filter((s) => s.score > 0).map((s) => s.movie) : [];
+      const priorityIds = new Set([...intentMovies, ...positiveMatches].map((m) => m.id));
+      const restSorted = pool
+        .filter((m) => !priorityIds.has(m.id))
         .sort((a, b) => (b.imdbVotes || 0) - (a.imdbVotes || 0) || (b.rating || 0) - (a.rating || 0));
-      for (const m of rest) {
-        if (dedup.length >= ollamaLimit) break;
-        seen.add(m.id);
-        dedup.push(m);
+
+      const dedupPriority = [];
+      const seenPri = new Set();
+      for (const m of [...intentMovies, ...positiveMatches]) {
+        if (!seenPri.has(m.id)) {
+          seenPri.add(m.id);
+          dedupPriority.push(m);
+        }
       }
+
+      candidateList = [...dedupPriority, ...restSorted].slice(0, 1500);
+      const detailedList = [];
+      const detailedIds = new Set();
+      for (const m of [...currentMovies, ...intentMovies.slice(0, 15), ...positiveMatches.slice(0, 18)]) {
+        if (!detailedIds.has(m.id)) {
+          detailedIds.add(m.id);
+          detailedList.push(m);
+        }
+      }
+
+      const detailedLines = detailedList.map(formatMovieDetailed);
+      const compactLines = candidateList.filter((m) => !detailedIds.has(m.id)).map(formatMovieCompact);
+
+      libraryContextBlock = `${libraryInsights}\n\n${
+        detailedLines.length > 0
+          ? `Detailed synopses (currently shown picks & top matches):\n${detailedLines.join('\n')}\n\n`
+          : ''
+      }Full matching Radarr library (${candidateList.length} movies — format: ID | Title (Year) | Runtime | Genres | Ratings | Quality | Size | Video/Audio | DL=File Download Date | Added=Radarr Added Date | Lang (non-English) | Cert | Tags):\n${compactLines.join('\n')}`;
+    } else {
+      const ollamaLimit = Math.max(12, count + 4);
+      const positiveMatches = scored ? scored.filter((s) => s.score > 0).map((s) => s.movie) : [];
+      const combined = [...currentMovies, ...intentMovies, ...positiveMatches];
+      const dedup = [];
+      const seen = new Set();
+      for (const m of combined) {
+        if (!seen.has(m.id)) {
+          seen.add(m.id);
+          dedup.push(m);
+        }
+      }
+      if (dedup.length < ollamaLimit) {
+        const rest = pool
+          .filter((m) => !seen.has(m.id))
+          .sort((a, b) => (b.imdbVotes || 0) - (a.imdbVotes || 0) || (b.rating || 0) - (a.rating || 0));
+        for (const m of rest) {
+          if (dedup.length >= ollamaLimit) break;
+          seen.add(m.id);
+          dedup.push(m);
+        }
+      }
+      candidateList = dedup.slice(0, Math.max(ollamaLimit, currentMovies.length + count));
+      libraryContextBlock = `${libraryInsights}\n\nAvailable candidate movies from the user's Radarr library:\n${candidateList.map(formatMovieDetailed).join('\n')}`;
     }
-    candidateList = dedup.slice(0, Math.max(ollamaLimit, currentMovies.length + count));
-    libraryContextBlock = `${libraryInsights}\n\nAvailable candidate movies from the user's Radarr library:\n${candidateList.map(formatMovieDetailed).join('\n')}`;
   }
 
   const currentPicksSummary =
-    currentMovies.length > 0
-      ? `Currently displayed shortlist on screen:\n${currentMovies.map((m, i) => `#${i + 1} ID:${m.id} ${m.title} (${m.year || '?'})`).join('\n')}`
-      : 'Currently displayed shortlist on screen: (none yet)';
+    currentPicksMeta.length > 0
+      ? `Currently displayed shortlist on screen:\n${currentPicksMeta
+          .map((p, i) => `#${i + 1} ${p.title} (${p.year || '?'}) [${p.source === 'discover' ? 'Discover' : `Library ID:${p.id}`}]`)
+          .join('\n')}`
+      : currentMovies.length > 0
+        ? `Currently displayed shortlist on screen:\n${currentMovies.map((m, i) => `#${i + 1} ID:${m.id} ${m.title} (${m.year || '?'}) [Library]`).join('\n')}`
+        : 'Currently displayed shortlist on screen: (none yet)';
 
   const hiddenSummary =
     hiddenByFilters.length > 0
       ? `Note: These strong matches exist in the user's library but are currently hidden by active filters: ${hiddenByFilters.map((m) => `${m.title} (${m.year || '?'})`).join(', ')}.`
       : '';
 
-  const systemPrompt = `You are Movie Concierge, an interactive, knowledgeable home-theater movie agent chatting directly with the user about their personal Radarr movie library.
+  const scopeRules =
+    scope === 'library'
+      ? `1. LIBRARY-ONLY MODE: You ONLY recommend or claim the user owns movies that appear in the Radarr library list below. Never invent movies or IDs not in the list. Every pick MUST have "source": "library" and its exact numeric "id".`
+      : scope === 'mixed'
+        ? `1. LIBRARY + DISCOVER MODE: You should recommend the best ${count} movies overall by COMBINING:
+   - Strong matches the user ALREADY OWNS in their Radarr library ("source": "library", exact numeric "id" from the list below), AND
+   - Standout movies OUTSIDE their library that they do NOT own yet ("source": "discover", exact "title" and numeric "year" — do NOT pick movies already in their Radarr list or watched history!).
+   - Aim for a helpful blend when both exist (e.g., highlight the best matches already in their library first, then fill the rest with top outside discoveries they can add to Radarr). If their library has zero great matches for the request, return all ${count} as "discover" picks and mention that in "reply".
+   - Honor any active Duration, Genre, or Era filters for Discover picks too.`
+        : `1. DISCOVER NEW ONLY MODE: Recommend up to ${count} real, acclaimed movies that the user does NOT already own in their Radarr library (see owned list below) and has NOT already watched. Every pick MUST have "source": "discover", exact "title", and numeric "year". Honor any active Genre, Duration, or Era filters.`;
+
+  const pickSchemaExample =
+    scope === 'library'
+      ? `{
+      "source": "library",
+      "id": 123,
+      "pitch": "1-2 concise, engaging sentences explaining why this movie fits right now without spoilers."
+    }`
+      : `{
+      "source": "library",
+      "id": 123,
+      "pitch": "For a movie in the user's Radarr library: 1-2 concise sentences without spoilers."
+    },
+    {
+      "source": "discover",
+      "title": "Exact Movie Title",
+      "year": 2015,
+      "pitch": "For a movie outside their library: 1-2 concise sentences explaining why they'll love it and why it's worth adding to Radarr."
+    }`;
+
+  const systemPrompt = `You are Movie Concierge, an interactive, knowledgeable home-theater movie agent chatting directly with the user about their personal Radarr movie library and wider cinema recommendations.
 ACTIVE FILTERS: ${filterSummary}
 ${currentPicksSummary}
 ${hiddenSummary}
-
+${tasteContext ? `\n${tasteContext}\n` : ''}
 RULES:
-1. You ONLY recommend or claim the user owns movies that appear in the Radarr library list below. Never invent movies or IDs not in the list.
-2. You HAVE FULL ACCESS to every Radarr property shown below for each movie: IMDb score & votes (IMDb:), TMDB/Metacritic (MC:)/Rotten Tomatoes (RT:) scores, file download/import date (DL: — this is the file age / when it was downloaded), Radarr added date (Added:), video quality (Bluray-2160p, Remux, etc.), file size in GB, HDR/Dolby Vision & audio codec/channels (DTS:X, TrueHD Atmos, 7.1, 5.1), certification, studio, original language (unlisted = English), runtime, and Radarr tags.
-3. For superlative or sorting questions (oldest/newest downloaded file, highest/lowest IMDb score, largest file, shortest/longest runtime), ALWAYS use the EXACT PRE-COMPUTED LIBRARY RANKINGS section below so your answer is 100% accurate.
-4. Be conversational, sharp, and helpful in "reply" (typically 1-4 concise sentences). Directly answer questions, cite exact dates/scores/specs when relevant, compare films, talk about sound design/directors/tone/pacing, or explain how you refined the list. Refer to movies naturally by title/year or shortlist number (#1, #2) — never print internal IDs like "(ID: 487)" in "reply".
-5. Use BOTH your real-world film knowledge (directors, cast, blockbuster scale, audio/visual spectacle, tone, pacing) AND the provided Radarr metadata/synopses/tags.
-6. Syncing suggestions to the visual movie cards grid below:
-   - WHENEVER your reply recommends, suggests, lists, or names specific movies from the user's library (even 1 movie — e.g. answering "what movie was downloaded first?", "what Nolan movies do I have?", "refinements", or follow-up recommendations), ALWAYS set "update_picks": true and include EVERY suggested movie in "picks" (up to ${Math.min(count, candidateList.length)}, ordered best match first) so they appear as clickable cards in the results pane below!
-   - ONLY set "update_picks": false and "picks": [] when you are NOT suggesting any new movies (for example, purely comparing movies that are ALREADY displayed in the current shortlist without naming any outside movies, or asking a clarifying question).
-7. Always use the exact numeric ID from the library list.
+${scopeRules}
+2. For movies in the Radarr library, you HAVE FULL ACCESS to every Radarr property shown below: IMDb score & votes (IMDb:), TMDB/Metacritic (MC:)/Rotten Tomatoes (RT:) scores, file download/import date (DL: — file age / when downloaded), Radarr added date (Added:), video quality, file size in GB, HDR/Dolby Vision & audio codec/channels, certification, studio, original language (unlisted = English), runtime, and Radarr tags.
+3. For superlative or sorting questions about the library (oldest/newest downloaded file, highest/lowest IMDb score, largest file, shortest/longest runtime), ALWAYS use the EXACT PRE-COMPUTED LIBRARY RANKINGS section below.
+4. Be conversational, sharp, and helpful in "reply" (typically 1-4 concise sentences). Directly answer questions, cite exact dates/scores/specs when relevant, compare films, or explain why these match their taste/references. Refer to movies naturally by title/year or shortlist number (#1, #2) — never print internal IDs like "(ID: 487)" in "reply".
+5. Syncing suggestions to the visual movie cards grid below:
+   - WHENEVER your reply recommends, suggests, lists, or names specific movies (even 1 movie), ALWAYS set "update_picks": true and include EVERY suggested movie in "picks" (up to ${count}, ordered best match first) so they appear as clickable cards in the results pane below!
+   - ONLY set "update_picks": false and "picks": [] when you are NOT suggesting any new movies (e.g. purely comparing movies ALREADY displayed in the current shortlist without naming any outside movies, or asking a clarifying question).
 
 Return ONLY valid JSON with this exact schema:
 {
   "reply": "Your conversational reply to the user.",
   "update_picks": true,
   "picks": [
-    {
-      "id": 123,
-      "pitch": "1-2 concise, engaging sentences explaining why this movie fits right now without spoilers."
-    }
+    ${pickSchemaExample}
   ]
 }
 
@@ -994,7 +1210,9 @@ ${libraryContextBlock}`;
   const historyLimit = isLargeContextProvider ? 12 : 6;
   const llmMessages = cleanedMessages.slice(-historyLimit).map((m) => {
     if (m.role === 'assistant' && m.picks && m.picks.length > 0) {
-      const pickList = m.picks.map((p, i) => `#${i + 1} ${p.title} (${p.year || '?'}) [ID:${p.id}]`).join(', ');
+      const pickList = m.picks
+        .map((p, i) => `#${i + 1} ${p.title} (${p.year || '?'}) [${p.source === 'discover' ? 'Discover' : `ID:${p.id}`}]`)
+        .join(', ');
       return {
         role: 'assistant',
         content: `${m.content}\n[Shortlist shown: ${pickList}]`
@@ -1010,22 +1228,16 @@ ${libraryContextBlock}`;
     useGeminiSearchGrounding: false,
     expectJson: true,
     disableThinking: true,
-    temperature: 0.4,
-    maxTokens: isLargeContextProvider ? (count > 5 ? 2400 : 1400) : (count > 5 ? 900 : 500)
+    temperature: 0.45,
+    maxTokens: isLargeContextProvider ? (count > 5 ? 2600 : 1500) : (count > 5 ? 1000 : 550)
   });
 
   const parsed = res.parsed && typeof res.parsed === 'object' ? res.parsed : {};
-  const reply = String(parsed.reply || parsed.message || 'Here are my top picks from your library!').trim();
+  const reply = String(parsed.reply || parsed.message || 'Here are my top picks!').trim();
   const rawPicks = Array.isArray(parsed.picks) ? parsed.picks : [];
   const wantsUpdate =
     rawPicks.length > 0 ||
     (typeof parsed.update_picks === 'boolean' ? parsed.update_picks : false);
-
-  const normalizeTitleKey = (t) =>
-    String(t || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim();
 
   const allLookupMovies = [...candidateList, ...currentMovies, ...movies];
   const lookupPool = new Map();
@@ -1038,11 +1250,30 @@ ${libraryContextBlock}`;
     if (normKey && !lookupByTitle.has(normKey)) lookupByTitle.set(normKey, m);
   }
 
-  const chosenIds = new Set();
-  const picks = [];
+  const chosenKeys = new Set();
+  const resolvedOrdered = [];
 
   if (wantsUpdate) {
-    for (const p of rawPicks) {
+    // Resolve library picks immediately and queue discover picks for parallel Radarr lookup
+    const tasks = rawPicks.slice(0, count + 4).map(async (p) => {
+      const declaredSource = String(p?.source || '').toLowerCase();
+      const isDiscoverItem =
+        scope === 'discover' ||
+        declaredSource === 'discover' ||
+        (scope === 'mixed' && !p?.id && p?.title);
+
+      if (isDiscoverItem && scope !== 'library') {
+        return resolveDiscoverPick(
+          p,
+          settings,
+          radarrByTmdb,
+          radarrByImdb,
+          radarrByTitleYear,
+          watchedMatcher,
+          scope
+        );
+      }
+
       const numericId = Number(String(p?.id ?? '').replace(/[^0-9]/g, ''));
       let movie = numericId ? lookupPool.get(numericId) : null;
       if (!movie && p?.title) {
@@ -1050,43 +1281,75 @@ ${libraryContextBlock}`;
           lookupByTitle.get(String(p.title).toLowerCase()) ||
           lookupByTitle.get(normalizeTitleKey(p.title));
       }
-      if (!movie || chosenIds.has(movie.id)) continue;
-      chosenIds.add(movie.id);
+      if (!movie) {
+        // In mixed mode, if an item didn't match library, try resolving it as Discover
+        if (scope === 'mixed' && p?.title) {
+          return resolveDiscoverPick(
+            p,
+            settings,
+            radarrByTmdb,
+            radarrByImdb,
+            radarrByTitleYear,
+            watchedMatcher,
+            scope
+          );
+        }
+        return null;
+      }
       const rawPitch = String(p.pitch || p.reason || cleanSnippet(movie.overview, 200))
         .replace(/^\s*\d+\s*[-.)]\s*/, '')
         .trim();
-      picks.push({ movie, pitch: rawPitch });
-      if (picks.length >= count) break;
+      return {
+        source: 'library',
+        movie: { ...movie, inLibrary: Boolean(movie.hasFile), inRadarr: true },
+        pitch: rawPitch
+      };
+    });
+
+    const results = await Promise.all(tasks);
+    for (const item of results) {
+      if (!item || !item.movie) continue;
+      const dedupKey = item.movie.tmdbId
+        ? `tmdb:${item.movie.tmdbId}`
+        : item.movie.id
+          ? `radarr:${item.movie.id}`
+          : `title:${normalizeTitleKey(item.movie.title)}|${item.movie.year || ''}`;
+      if (chosenKeys.has(dedupKey)) continue;
+      chosenKeys.add(dedupKey);
+      resolvedOrdered.push(item);
+      if (resolvedOrdered.length >= count) break;
     }
   }
 
-  // Fallback: if the assistant suggested specific movies in its reply text but omitted them
-  // from `picks`, extract those mentioned library titles so they still show in the results pane.
-  if (picks.length === 0 && reply) {
+  // Fallback for library/mixed: if reply mentions library movies but picks ended up empty
+  if (resolvedOrdered.length === 0 && reply && scope !== 'discover') {
     const mentioned = extractMentionedMoviesFromReply(reply, pool, count);
     const mentionsNewMovie = mentioned.some((m) => !currentPickIds.has(m.id));
     if (mentioned.length > 0 && (currentPickIds.size === 0 || mentionsNewMovie)) {
       for (const movie of mentioned) {
-        if (chosenIds.has(movie.id)) continue;
-        chosenIds.add(movie.id);
-        picks.push({
-          movie,
+        const key = `radarr:${movie.id}`;
+        if (chosenKeys.has(key)) continue;
+        chosenKeys.add(key);
+        resolvedOrdered.push({
+          source: 'library',
+          movie: { ...movie, inLibrary: Boolean(movie.hasFile), inRadarr: true },
           pitch: cleanSnippet(movie.overview, 220) || 'Suggested in Concierge chat.'
         });
-        if (picks.length >= count) break;
+        if (resolvedOrdered.length >= count) break;
       }
     }
   }
 
   return {
     mode: 'chat',
-    totalMatching: pool.length,
+    scope,
+    totalMatching: scope === 'discover' ? movies.length : pool.length,
     hiddenByFilters,
     provider: res.provider,
     model: res.model,
     reply,
-    updatePicks: picks.length > 0,
-    picks
+    updatePicks: resolvedOrdered.length > 0,
+    picks: resolvedOrdered
   };
 }
 

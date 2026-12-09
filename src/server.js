@@ -81,6 +81,45 @@ app.post('/api/test/radarr', async (req, res) => {
   }
 });
 
+app.get('/api/radarr/options', async (req, res) => {
+  try {
+    const s = db.getSettings();
+    const [rootFolders, qualityProfiles] = await Promise.all([
+      radarr.getRootFolders(s.radarr_url, s.radarr_api_key),
+      radarr.getQualityProfiles(s.radarr_url, s.radarr_api_key)
+    ]);
+    res.json({ ok: true, rootFolders, qualityProfiles });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err.message, rootFolders: [], qualityProfiles: [] });
+  }
+});
+
+app.post('/api/radarr/add', async (req, res) => {
+  try {
+    const s = db.getSettings();
+    const body = req.body || {};
+    if (!body.tmdbId) {
+      return res.status(400).json({ error: 'tmdbId is required' });
+    }
+    const added = await radarr.addMovie(s.radarr_url, s.radarr_api_key, {
+      tmdbId: Number(body.tmdbId),
+      rootFolderPath: body.rootFolderPath || s.radarr_root_folder || undefined,
+      qualityProfileId: Number(body.qualityProfileId || s.radarr_quality_profile_id || 0) || undefined,
+      searchForMovie:
+        body.searchForMovie !== undefined
+          ? Boolean(body.searchForMovie)
+          : String(s.radarr_search_on_add || 'true') === 'true',
+      monitored:
+        body.monitored !== undefined
+          ? Boolean(body.monitored)
+          : String(s.radarr_monitored_on_add || 'true') === 'true'
+    });
+    res.json({ ok: true, movie: added });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/ollama/models', async (req, res) => {
   try {
     const s = db.getSettings();
@@ -121,12 +160,16 @@ app.get('/api/library/meta', async (req, res) => {
       .sort((a, b) => b[1] - a[1])
       .map(([name, count]) => ({ name, count }));
 
+    const taste = db.getTasteHistory();
+    const ratedCount = taste.filter((t) => Number(t.user_rating || 0) > 0).length;
+
     res.json({
       totalMovies: movies.length,
       withFile,
       readyCount,
       waitCount,
-      watchedCount: watched.length,
+      watchedCount: taste.length || watched.length,
+      ratedCount,
       genres
     });
   } catch (err) {
@@ -153,33 +196,237 @@ app.post('/api/picker/chat', async (req, res) => {
 });
 
 app.post('/api/watched', (req, res) => {
-  const { radarrId, imdbId, title, watched } = req.body || {};
-  if (!radarrId) return res.status(400).json({ error: 'radarrId required' });
-  db.setWatched(Number(radarrId), imdbId, title, Boolean(watched));
+  const { radarrId, tmdbId, imdbId, title, year, genres, userRating, watched } = req.body || {};
+  if (!radarrId && !title) return res.status(400).json({ error: 'radarrId or title required' });
+  if (radarrId) {
+    db.setWatched(Number(radarrId), imdbId, title, Boolean(watched), {
+      tmdbId,
+      year,
+      genres,
+      userRating
+    });
+  } else if (watched) {
+    db.upsertTasteEntry({
+      radarr_id: null,
+      tmdb_id: tmdbId || null,
+      imdb_id: imdbId || null,
+      title,
+      year: year || null,
+      genres: genres || '',
+      user_rating: userRating ?? null,
+      source: 'app'
+    });
+  }
   res.json({ ok: true });
 });
 
-app.post('/api/watched/import-imdb', async (req, res) => {
+app.get('/api/taste', (req, res) => {
+  const items = db.getTasteHistory();
+  const ratedCount = items.filter((i) => Number(i.user_rating || 0) > 0).length;
+  res.json({ items, total: items.length, ratedCount });
+});
+
+app.post('/api/taste', (req, res) => {
   try {
-    const text = String(req.body?.content || '');
-    const ids = new Set((text.match(/tt\d{6,10}/g) || []).map((id) => id.toLowerCase()));
-    if (ids.size === 0) {
-      return res.status(400).json({ error: 'No IMDb IDs (tt...) found in uploaded text/CSV.' });
+    const b = req.body || {};
+    if (!b.title && !b.radarrId && !b.imdbId) {
+      return res.status(400).json({ error: 'title, radarrId, or imdbId is required' });
     }
-    const s = db.getSettings();
-    const movies = await radarr.getMovies(s.radarr_url, s.radarr_api_key, false);
-    let matched = 0;
-    for (const m of movies) {
-      if (m.imdbId && ids.has(m.imdbId.toLowerCase())) {
-        db.setWatched(m.id, m.imdbId, m.title, true);
-        matched++;
-      }
-    }
-    res.json({ ok: true, imdbIdsFound: ids.size, matchedInRadarr: matched });
+    const saved = db.upsertTasteEntry({
+      radarr_id: b.radarrId || b.radarr_id || null,
+      tmdb_id: b.tmdbId || b.tmdb_id || null,
+      imdb_id: b.imdbId || b.imdb_id || null,
+      title: b.title || 'Unknown',
+      year: b.year || null,
+      genres: b.genres || '',
+      directors: b.directors || '',
+      user_rating: b.userRating ?? b.user_rating ?? null,
+      source: b.source || 'app'
+    });
+    res.json({ ok: true, item: saved });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
+
+app.put('/api/taste/:id', (req, res) => {
+  try {
+    const item = db.updateTasteRating(req.params.id, req.body?.userRating ?? req.body?.user_rating ?? null);
+    if (!item) return res.status(404).json({ error: 'Entry not found' });
+    res.json({ ok: true, item });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/taste/:id', (req, res) => {
+  const deleted = db.deleteTasteEntry(req.params.id);
+  res.json({ ok: true, deleted });
+});
+
+function parseCsvRows(text) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  const src = String(text || '').replace(/^\uFEFF/, '');
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field.trim());
+      field = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && src[i + 1] === '\n') i++;
+      row.push(field.trim());
+      if (row.some((cell) => cell !== '')) rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  if (field !== '' || row.length > 0) {
+    row.push(field.trim());
+    if (row.some((cell) => cell !== '')) rows.push(row);
+  }
+  return rows;
+}
+
+async function handleCsvImport(req, res) {
+  try {
+    const text = String(req.body?.content || '');
+    if (!text.trim()) {
+      return res.status(400).json({ error: 'Uploaded file is empty.' });
+    }
+    const s = db.getSettings();
+    let radarrMovies = [];
+    try {
+      radarrMovies = await radarr.getMovies(s.radarr_url, s.radarr_api_key, false);
+    } catch {
+      // Radarr optional for CSV import
+    }
+    const byImdb = new Map();
+    const byTitleYear = new Map();
+    for (const m of radarrMovies) {
+      if (m.imdbId) byImdb.set(m.imdbId.toLowerCase(), m);
+      const tk = String(m.title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (tk && m.year) byTitleYear.set(`${tk}|${m.year}`, m);
+      if (tk && !byTitleYear.has(`${tk}|*`)) byTitleYear.set(`${tk}|*`, m);
+    }
+
+    const rows = parseCsvRows(text);
+    let imported = 0;
+    let ratedImported = 0;
+    let matchedInRadarr = 0;
+
+    if (rows.length >= 2) {
+      const headers = rows[0].map((h) => h.toLowerCase().replace(/[^a-z0-9]/g, ''));
+      const idx = (names) => {
+        for (const n of names) {
+          const i = headers.indexOf(n);
+          if (i !== -1) return i;
+        }
+        return -1;
+      };
+      const iTitle = idx(['title', 'name', 'movie', 'movietitle']);
+      const iImdb = idx(['const', 'imdbid', 'imdb', 'tconst']);
+      const iRating = idx(['yourrating', 'rating', 'myrating', 'score', 'userrating']);
+      const iYear = idx(['year', 'releaseyear']);
+      const iGenres = idx(['genres', 'genre']);
+      const iDirectors = idx(['directors', 'director']);
+      const iDate = idx(['daterated', 'watchedat', 'date', 'created']);
+      const iType = idx(['titletype', 'type']);
+
+      if (iTitle !== -1 || iImdb !== -1) {
+        for (const cols of rows.slice(1)) {
+          // Skip TV episodes/series if IMDb export includes Title Type
+          if (iType !== -1 && cols[iType] && !/movie|film|video|special/i.test(cols[iType])) {
+            continue;
+          }
+          const imdbId = iImdb !== -1 && /^tt\d+/i.test(cols[iImdb] || '') ? cols[iImdb].toLowerCase() : null;
+          let title = iTitle !== -1 ? cols[iTitle] || '' : '';
+          const year = iYear !== -1 && /^\d{4}$/.test(cols[iYear] || '') ? Number(cols[iYear]) : null;
+          const rawRating = iRating !== -1 ? cols[iRating] : '';
+          const parsedRating = rawRating !== '' && !Number.isNaN(Number(rawRating)) ? Number(rawRating) : null;
+          const genres = iGenres !== -1 ? cols[iGenres] || '' : '';
+          const directors = iDirectors !== -1 ? cols[iDirectors] || '' : '';
+          const dateStr = iDate !== -1 && cols[iDate] ? cols[iDate] : null;
+
+          const tk = title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+          const radarrMatch =
+            (imdbId && byImdb.get(imdbId)) ||
+            (tk && year && byTitleYear.get(`${tk}|${year}`)) ||
+            (tk && byTitleYear.get(`${tk}|*`)) ||
+            null;
+
+          if (!title && radarrMatch) title = radarrMatch.title;
+          if (!title && !imdbId) continue;
+
+          db.upsertTasteEntry({
+            radarr_id: radarrMatch?.id || null,
+            tmdb_id: radarrMatch?.tmdbId || null,
+            imdb_id: imdbId || radarrMatch?.imdbId || null,
+            title: title || imdbId,
+            year: year || radarrMatch?.year || null,
+            genres: genres || (radarrMatch?.genres || []).join(', '),
+            directors,
+            user_rating: parsedRating,
+            watched_at: dateStr && !Number.isNaN(Date.parse(dateStr)) ? new Date(dateStr).toISOString() : undefined,
+            source: 'csv'
+          });
+          imported++;
+          if (parsedRating) ratedImported++;
+          if (radarrMatch) matchedInRadarr++;
+        }
+      }
+    }
+
+    // Fallback: extract raw tt... IMDb IDs if file wasn't a structured CSV
+    if (imported === 0) {
+      const ids = new Set((text.match(/tt\d{6,10}/g) || []).map((id) => id.toLowerCase()));
+      if (ids.size === 0) {
+        return res.status(400).json({
+          error: 'Could not parse CSV. Include headers like Title, Year, Rating (or an IMDb Ratings CSV).'
+        });
+      }
+      for (const imdbId of ids) {
+        const radarrMatch = byImdb.get(imdbId) || null;
+        db.upsertTasteEntry({
+          radarr_id: radarrMatch?.id || null,
+          tmdb_id: radarrMatch?.tmdbId || null,
+          imdb_id: imdbId,
+          title: radarrMatch?.title || imdbId,
+          year: radarrMatch?.year || null,
+          genres: (radarrMatch?.genres || []).join(', '),
+          user_rating: null,
+          source: 'csv'
+        });
+        imported++;
+        if (radarrMatch) matchedInRadarr++;
+      }
+    }
+
+    res.json({ ok: true, imported, ratedImported, matchedInRadarr });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+app.post('/api/watched/import-imdb', handleCsvImport);
+app.post('/api/taste/import-csv', handleCsvImport);
 
 // --- Disc Release Tracker ---
 app.get('/api/tracker/verdicts', async (req, res) => {

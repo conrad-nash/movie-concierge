@@ -49,6 +49,20 @@ db.exec(`
     watched_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS taste_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    radarr_id INTEGER,
+    tmdb_id INTEGER,
+    imdb_id TEXT,
+    title TEXT NOT NULL,
+    year INTEGER,
+    genres TEXT DEFAULT '',
+    directors TEXT DEFAULT '',
+    user_rating INTEGER,
+    watched_at TEXT NOT NULL,
+    source TEXT DEFAULT 'app'
+  );
+
   CREATE TABLE IF NOT EXISTS scan_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL,
@@ -79,6 +93,10 @@ if (!verdictCols.has('size_on_disk')) {
 const DEFAULTS = {
   radarr_url: process.env.RADARR_URL || 'http://localhost:7878',
   radarr_api_key: process.env.RADARR_API_KEY || '',
+  radarr_root_folder: '',
+  radarr_quality_profile_id: '',
+  radarr_search_on_add: 'true',
+  radarr_monitored_on_add: 'true',
   llm_provider: process.env.LLM_PROVIDER || 'ollama',
   ollama_url: process.env.OLLAMA_URL || 'http://localhost:11434',
   ollama_model: process.env.OLLAMA_MODEL || 'mistral:latest',
@@ -102,6 +120,18 @@ function initDefaults() {
   const insert = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   for (const [k, v] of Object.entries(DEFAULTS)) {
     insert.run(k, String(v));
+  }
+  // One-time backfill from legacy watched_movies into taste_history
+  const legacyRows = db.prepare('SELECT radarr_id, imdb_id, title, watched_at FROM watched_movies').all();
+  for (const r of legacyRows) {
+    const exists = db
+      .prepare('SELECT id FROM taste_history WHERE radarr_id = ? OR (imdb_id IS NOT NULL AND imdb_id = ?)')
+      .get(r.radarr_id, r.imdb_id || null);
+    if (!exists) {
+      db.prepare(
+        'INSERT INTO taste_history (radarr_id, imdb_id, title, watched_at, source) VALUES (?, ?, ?, ?, ?)'
+      ).run(r.radarr_id, r.imdb_id || null, r.title || 'Unknown', r.watched_at, 'app');
+    }
   }
 }
 
@@ -247,14 +277,136 @@ function getWatchedIds() {
   return rows;
 }
 
-function setWatched(radarrId, imdbId, title, watched) {
+function setWatched(radarrId, imdbId, title, watched, extra = {}) {
   if (watched) {
+    const now = new Date().toISOString();
     db.prepare(
       'INSERT OR REPLACE INTO watched_movies (radarr_id, imdb_id, title, watched_at) VALUES (?, ?, ?, ?)'
-    ).run(radarrId, imdbId || null, title || null, new Date().toISOString());
+    ).run(radarrId, imdbId || null, title || null, now);
+    upsertTasteEntry({
+      radarr_id: radarrId,
+      tmdb_id: extra.tmdbId || null,
+      imdb_id: imdbId || null,
+      title: title || 'Unknown',
+      year: extra.year || null,
+      genres: extra.genres || '',
+      directors: extra.directors || '',
+      user_rating: extra.userRating ?? null,
+      source: extra.source || 'app'
+    });
   } else {
     db.prepare('DELETE FROM watched_movies WHERE radarr_id = ?').run(radarrId);
+    db.prepare('DELETE FROM taste_history WHERE radarr_id = ?').run(radarrId);
   }
+}
+
+function getTasteHistory() {
+  return db
+    .prepare(
+      'SELECT * FROM taste_history ORDER BY CASE WHEN user_rating IS NOT NULL THEN 0 ELSE 1 END, user_rating DESC, watched_at DESC'
+    )
+    .all();
+}
+
+function upsertTasteEntry(entry) {
+  const radarrId = entry.radarr_id ? Number(entry.radarr_id) : null;
+  const tmdbId = entry.tmdb_id ? Number(entry.tmdb_id) : null;
+  const imdbId = entry.imdb_id ? String(entry.imdb_id).trim().toLowerCase() : null;
+  const title = String(entry.title || 'Unknown').trim();
+  const year = entry.year ? Number(entry.year) : null;
+  const genres = Array.isArray(entry.genres) ? entry.genres.join(', ') : String(entry.genres || '');
+  const directors = Array.isArray(entry.directors) ? entry.directors.join(', ') : String(entry.directors || '');
+  const rawRating = entry.user_rating !== undefined && entry.user_rating !== null && entry.user_rating !== ''
+    ? Math.min(Math.max(Math.round(Number(entry.user_rating)), 1), 10)
+    : null;
+  const userRating = Number.isNaN(rawRating) ? null : rawRating;
+  const watchedAt = entry.watched_at || new Date().toISOString();
+  const source = entry.source || 'app';
+
+  let existing = null;
+  if (imdbId) {
+    existing = db.prepare('SELECT * FROM taste_history WHERE LOWER(imdb_id) = ?').get(imdbId);
+  }
+  if (!existing && tmdbId) {
+    existing = db.prepare('SELECT * FROM taste_history WHERE tmdb_id = ?').get(tmdbId);
+  }
+  if (!existing && radarrId) {
+    existing = db.prepare('SELECT * FROM taste_history WHERE radarr_id = ?').get(radarrId);
+  }
+  if (!existing && title) {
+    existing = year
+      ? db.prepare('SELECT * FROM taste_history WHERE LOWER(title) = LOWER(?) AND year = ?').get(title, year)
+      : db.prepare('SELECT * FROM taste_history WHERE LOWER(title) = LOWER(?)').get(title);
+  }
+
+  let rowId;
+  if (existing) {
+    db.prepare(`
+      UPDATE taste_history SET
+        radarr_id = COALESCE(?, radarr_id),
+        tmdb_id = COALESCE(?, tmdb_id),
+        imdb_id = COALESCE(?, imdb_id),
+        title = ?,
+        year = COALESCE(?, year),
+        genres = CASE WHEN ? != '' THEN ? ELSE genres END,
+        directors = CASE WHEN ? != '' THEN ? ELSE directors END,
+        user_rating = COALESCE(?, user_rating),
+        watched_at = ?,
+        source = ?
+      WHERE id = ?
+    `).run(
+      radarrId,
+      tmdbId,
+      imdbId,
+      title || existing.title,
+      year,
+      genres,
+      genres,
+      directors,
+      directors,
+      userRating,
+      watchedAt,
+      source,
+      existing.id
+    );
+    rowId = existing.id;
+  } else {
+    const res = db
+      .prepare(`
+        INSERT INTO taste_history (
+          radarr_id, tmdb_id, imdb_id, title, year, genres, directors, user_rating, watched_at, source
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(radarrId, tmdbId, imdbId, title, year, genres, directors, userRating, watchedAt, source);
+    rowId = Number(res.lastInsertRowid);
+  }
+
+  if (radarrId) {
+    db.prepare(
+      'INSERT OR REPLACE INTO watched_movies (radarr_id, imdb_id, title, watched_at) VALUES (?, ?, ?, ?)'
+    ).run(radarrId, imdbId, title, watchedAt);
+  }
+
+  return db.prepare('SELECT * FROM taste_history WHERE id = ?').get(rowId);
+}
+
+function updateTasteRating(id, rating) {
+  const val = rating !== null && rating !== undefined && rating !== ''
+    ? Math.min(Math.max(Math.round(Number(rating)), 1), 10)
+    : null;
+  db.prepare('UPDATE taste_history SET user_rating = ? WHERE id = ?').run(Number.isNaN(val) ? null : val, Number(id));
+  return db.prepare('SELECT * FROM taste_history WHERE id = ?').get(Number(id));
+}
+
+function deleteTasteEntry(id) {
+  const row = db.prepare('SELECT * FROM taste_history WHERE id = ?').get(Number(id));
+  if (row) {
+    db.prepare('DELETE FROM taste_history WHERE id = ?').run(Number(id));
+    if (row.radarr_id) {
+      db.prepare('DELETE FROM watched_movies WHERE radarr_id = ?').run(row.radarr_id);
+    }
+  }
+  return Boolean(row);
 }
 
 function createScanRun(triggerType, provider, model) {
@@ -317,6 +469,10 @@ module.exports = {
   markVerdictSynced,
   getWatchedIds,
   setWatched,
+  getTasteHistory,
+  upsertTasteEntry,
+  updateTasteRating,
+  deleteTasteEntry,
   createScanRun,
   finishScanRun,
   getRecentScanRuns

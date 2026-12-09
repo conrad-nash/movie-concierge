@@ -1,6 +1,9 @@
 const state = {
   settings: null,
+  radarrOptions: { rootFolders: [], qualityProfiles: [] },
+  tasteItems: [],
   selectedGenres: new Set(),
+  scope: 'library',
   pickCount: 5,
   minRuntime: 0,
   maxRuntime: 0,
@@ -91,12 +94,17 @@ $$('.tab').forEach((btn) => {
     btn.classList.add('active');
     $(`#tab-${btn.dataset.tab}`).classList.add('active');
     if (btn.dataset.tab === 'tracker') loadTracker();
+    if (btn.dataset.tab === 'settings') {
+      loadTasteHistory();
+      loadRadarrOptions();
+    }
   });
 });
 
 // --- Init ---
 async function init() {
-  await Promise.all([loadSettings(), loadLibraryMeta(), loadTracker()]);
+  await loadSettings();
+  await Promise.all([loadLibraryMeta(), loadTracker(), loadRadarrOptions(), loadTasteHistory()]);
 }
 
 async function loadSettings() {
@@ -125,10 +133,135 @@ async function loadSettings() {
     }
     $('#set-gemini_search_grounding').checked = String(s.gemini_search_grounding) === 'true';
     $('#set-auto_sync_radarr').checked = String(s.auto_sync_radarr) === 'true';
+    $('#set-radarr_search_on_add').checked = String(s.radarr_search_on_add ?? 'true') === 'true';
     toggleProviderBox();
     await loadOllamaModels(s.ollama_url, s.ollama_model);
   } catch (err) {
     showToast(`Failed to load settings: ${err.message}`);
+  }
+}
+
+async function loadRadarrOptions() {
+  try {
+    const res = await api('/api/radarr/options');
+    state.radarrOptions = {
+      rootFolders: res.rootFolders || [],
+      qualityProfiles: res.qualityProfiles || []
+    };
+    const rfSel = $('#set-radarr_root_folder');
+    const qpSel = $('#set-radarr_quality_profile_id');
+    const savedRf = state.settings?.radarr_root_folder || '';
+    const savedQp = String(state.settings?.radarr_quality_profile_id || '');
+
+    if (rfSel) {
+      rfSel.innerHTML =
+        `<option value="">Auto (first movies folder)</option>` +
+        state.radarrOptions.rootFolders
+          .map(
+            (r) =>
+              `<option value="${escapeHtml(r.path)}" ${r.path === savedRf ? 'selected' : ''}>${escapeHtml(r.path)}${r.freeSpaceGB ? ` (${r.freeSpaceGB} GB free)` : ''}</option>`
+          )
+          .join('');
+    }
+    if (qpSel) {
+      qpSel.innerHTML =
+        `<option value="">Auto (default profile)</option>` +
+        state.radarrOptions.qualityProfiles
+          .map(
+            (q) =>
+              `<option value="${q.id}" ${String(q.id) === savedQp ? 'selected' : ''}>${escapeHtml(q.name)}</option>`
+          )
+          .join('');
+    }
+  } catch {
+    // Radarr offline or not configured yet
+  }
+}
+
+$('#btn-load-radarr-opts').addEventListener('click', loadRadarrOptions);
+
+async function loadTasteHistory() {
+  try {
+    const res = await api('/api/taste');
+    state.tasteItems = res.items || [];
+    const ratedCount = res.ratedCount || 0;
+    const total = res.total || 0;
+
+    const toggleLbl = $('#taste-toggle-label');
+    if (toggleLbl) {
+      toggleLbl.textContent = ratedCount > 0
+        ? `★ Use my ratings (${ratedCount} rated)`
+        : total > 0
+          ? `★ Use my history (${total} watched)`
+          : '★ Use my ratings';
+    }
+
+    const countEl = $('#taste-list-count');
+    if (countEl) {
+      countEl.textContent = total ? `(${total} total · ${ratedCount} rated)` : '';
+    }
+
+    const listEl = $('#taste-list');
+    if (!listEl) return;
+    if (!state.tasteItems.length) {
+      listEl.innerHTML = '<p class="muted small">No watched or rated movies yet. Rate movies as you watch them in the Picker or upload a CSV above.</p>';
+      return;
+    }
+
+    listEl.innerHTML = state.tasteItems
+      .slice(0, 150)
+      .map((item) => {
+        const opts = ['<option value="">No rating</option>']
+          .concat(
+            Array.from({ length: 10 }, (_, idx) => {
+              const v = 10 - idx;
+              return `<option value="${v}" ${Number(item.user_rating) === v ? 'selected' : ''}>${v}/10</option>`;
+            })
+          )
+          .join('');
+        return `
+          <div class="taste-row" data-id="${item.id}">
+            <div>
+              <strong>${escapeHtml(item.title)}</strong>
+              ${item.year ? `<span class="muted">(${item.year})</span>` : ''}
+            </div>
+            <div class="taste-row-controls">
+              <select class="taste-rating-select" data-id="${item.id}" aria-label="Rating">${opts}</select>
+              <button type="button" class="btn btn-secondary btn-sm btn-del-taste" data-id="${item.id}" title="Remove">✕</button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    $$('.taste-rating-select').forEach((sel) => {
+      sel.addEventListener('change', async () => {
+        try {
+          await api(`/api/taste/${sel.dataset.id}`, {
+            method: 'PUT',
+            body: { userRating: sel.value ? Number(sel.value) : null }
+          });
+          showToast(sel.value ? `Updated rating to ${sel.value}/10` : 'Cleared rating');
+          await loadTasteHistory();
+        } catch (err) {
+          showToast(`Error: ${err.message}`);
+        }
+      });
+    });
+
+    $$('.btn-del-taste').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await api(`/api/taste/${btn.dataset.id}`, { method: 'DELETE' });
+          showToast('Removed from watched history');
+          await loadTasteHistory();
+        } catch (err) {
+          showToast(`Error: ${err.message}`);
+        }
+      });
+    });
+  } catch {
+    // ignore
   }
 }
 
@@ -201,6 +334,9 @@ $('#settings-form').addEventListener('submit', async (e) => {
       gemini_search_grounding: $('#set-gemini_search_grounding').checked ? 'true' : 'false',
       radarr_url: $('#set-radarr_url').value.trim(),
       radarr_api_key: $('#set-radarr_api_key').value.trim(),
+      radarr_root_folder: $('#set-radarr_root_folder').value,
+      radarr_quality_profile_id: $('#set-radarr_quality_profile_id').value,
+      radarr_search_on_add: $('#set-radarr_search_on_add').checked ? 'true' : 'false',
       tag_ready: $('#set-tag_ready').value.trim(),
       tag_wait: $('#set-tag_wait').value.trim(),
       tag_check: $('#set-tag_check').value.trim(),
@@ -225,15 +361,16 @@ $('#btn-import-imdb').addEventListener('click', async () => {
   const file = $('#imdb-file').files[0];
   const out = $('#imdb-import-status');
   if (!file) {
-    out.textContent = 'Choose a CSV or HTML file first.';
+    out.textContent = 'Choose a CSV file first.';
     return;
   }
   out.textContent = 'Importing…';
   try {
     const content = await file.text();
-    const res = await api('/api/watched/import-imdb', { method: 'POST', body: { content } });
-    out.textContent = `Found ${res.imdbIdsFound} IMDb IDs; marked ${res.matchedInRadarr} Radarr movies as watched.`;
-    showToast(`Marked ${res.matchedInRadarr} movies as watched`);
+    const res = await api('/api/taste/import-csv', { method: 'POST', body: { content } });
+    out.textContent = `Imported ${res.imported} movies (${res.ratedImported} with ratings, ${res.matchedInRadarr} matched in Radarr).`;
+    showToast(`Imported ${res.imported} movies into your Taste Profile`);
+    await loadTasteHistory();
   } catch (err) {
     out.textContent = `Import failed: ${err.message}`;
   }
@@ -295,6 +432,26 @@ function resetAllFilters() {
 
 $('#btn-reset-filters').addEventListener('click', resetAllFilters);
 
+function setScope(nextScope) {
+  state.scope = ['library', 'mixed', 'discover'].includes(nextScope) ? nextScope : 'library';
+  $$('#scope-chips .chip').forEach((c) => c.classList.toggle('active', c.dataset.scope === state.scope));
+  const hints = {
+    library: 'Recommends movies ready in your Radarr library',
+    mixed: 'Combines matches in your library + new movies you can add to Radarr',
+    discover: 'Finds new movies outside your Radarr library that you can add in 1 click'
+  };
+  const hintEl = $('#scope-hint');
+  if (hintEl) hintEl.textContent = hints[state.scope];
+  const availEl = $('#picker-availability');
+  if (availEl) availEl.disabled = state.scope === 'discover';
+  const shuffleBtn = $('#btn-shuffle');
+  if (shuffleBtn) shuffleBtn.classList.toggle('hidden', state.scope === 'discover');
+}
+
+$$('#scope-chips .chip').forEach((btn) => {
+  btn.addEventListener('click', () => setScope(btn.dataset.scope));
+});
+
 function updatePickCountUI() {
   $('#btn-ai-pick').textContent = state.chatMessages.length > 0
     ? `✨ Send (${state.pickCount})`
@@ -339,15 +496,18 @@ function renderChatThread() {
       <div class="chat-empty">
         <div class="muted small">Ask for recommendations, refine results in follow-ups (<em>"something shorter"</em>, <em>"which of those has the best sound?"</em>, <em>"keep #1 and swap the rest"</em>), or try a starter:</div>
         <div class="starter-chips">
+          <button type="button" class="chip starter-chip" data-scope="mixed" data-prompt="Gritty westerns like Hostiles, 3:10 to Yuma, and Bone Tomahawk">Westerns like Hostiles &amp; 3:10 to Yuma</button>
           <button type="button" class="chip starter-chip" data-prompt="Blockbuster sci-fi with great visuals">Blockbuster sci-fi</button>
           <button type="button" class="chip starter-chip" data-prompt="Demo-worthy home theater sound design">Demo-worthy sound design</button>
-          <button type="button" class="chip starter-chip" data-prompt="Tense, gripping thriller I won't want to pause">Tense thriller</button>
           <button type="button" class="chip starter-chip" data-prompt="What are the best 90s classics in my library?">Best 90s classics</button>
         </div>
       </div>
     `;
     $$('.starter-chip').forEach((btn) => {
-      btn.addEventListener('click', () => sendChatMessage(btn.dataset.prompt));
+      btn.addEventListener('click', () => {
+        if (btn.dataset.scope) setScope(btn.dataset.scope);
+        sendChatMessage(btn.dataset.prompt);
+      });
     });
     return;
   }
@@ -371,12 +531,20 @@ function renderChatThread() {
 function renderPickerMeta({ shownCount, totalMatching, modelLabel, hiddenByFilters, rerunFn }) {
   const metaBar = $('#picker-meta');
   metaBar.classList.remove('hidden');
+  const libCount = state.currentPicks.filter((p) => p.source !== 'discover').length;
+  const discCount = state.currentPicks.filter((p) => p.source === 'discover').length;
+  const countDetail =
+    discCount > 0 && libCount > 0
+      ? `Showing <strong>${shownCount}</strong> picks (<strong>${libCount}</strong> in library · <strong>${discCount}</strong> discover)`
+      : discCount > 0
+        ? `Showing <strong>${discCount}</strong> new discoveries outside your library`
+        : `Showing <strong>${shownCount}</strong> picks from <strong>${totalMatching}</strong> matching movies`;
   const hiddenHint =
     hiddenByFilters && hiddenByFilters.length
       ? `<div style="width:100%; margin-top:4px; color:#fcd34d;">⚠️ Also matched outside your active filters: <strong>${hiddenByFilters.map((m) => `${escapeHtml(m.title)} (${m.year || '?'})`).join(', ')}</strong> — <button class="link-btn" id="btn-rerun-unfiltered">Reset filters &amp; re-run</button></div>`
       : '';
   metaBar.innerHTML = `
-    <span>Showing <strong>${shownCount}</strong> picks from <strong>${totalMatching}</strong> matching movies</span>
+    <span>${countDetail}</span>
     <span>Powered by <strong>${escapeHtml(modelLabel || 'Concierge')}</strong>${state.excludedIds.length ? ` · <button class="link-btn" id="btn-reset-skipped">Reset ${state.excludedIds.length} skipped</button>` : ''}</span>
     ${hiddenHint}
   `;
@@ -396,6 +564,24 @@ function renderPickerMeta({ shownCount, totalMatching, modelLabel, hiddenByFilte
   }
 }
 
+function buildAddOverrideOptionsHtml() {
+  const defaultRf = state.settings?.radarr_root_folder || '';
+  const defaultQp = String(state.settings?.radarr_quality_profile_id || '');
+  const rfOpts = (state.radarrOptions.rootFolders || [])
+    .map(
+      (r) =>
+        `<option value="${escapeHtml(r.path)}" ${r.path === defaultRf ? 'selected' : ''}>${escapeHtml(r.path)}</option>`
+    )
+    .join('');
+  const qpOpts = (state.radarrOptions.qualityProfiles || [])
+    .map(
+      (q) =>
+        `<option value="${q.id}" ${String(q.id) === defaultQp ? 'selected' : ''}>${escapeHtml(q.name)}</option>`
+    )
+    .join('');
+  return { rfOpts, qpOpts };
+}
+
 function renderMoviePicks(picks) {
   const results = $('#picker-results');
   state.currentPicks = picks || [];
@@ -405,8 +591,13 @@ function renderMoviePicks(picks) {
     return;
   }
 
+  const hasMixed = state.currentPicks.some((p) => p.source === 'discover') && state.currentPicks.some((p) => p.source !== 'discover');
+  const { rfOpts, qpOpts } = buildAddOverrideOptionsHtml();
+
   results.innerHTML = state.currentPicks
-    .map(({ movie, pitch }, idx) => {
+    .map((pick, idx) => {
+      const { movie, pitch } = pick;
+      const isDiscover = pick.source === 'discover' && !movie.inRadarr;
       const poster = movie.posterUrl || '';
       const rating = movie.imdbRating
         ? `★ IMDb ${movie.imdbRating.toFixed(1)}`
@@ -416,6 +607,15 @@ function renderMoviePicks(picks) {
       const dlDate = movie.fileDateAdded ? String(movie.fileDateAdded).slice(0, 10) : '';
       const radarrUrl = getRadarrMovieUrl(movie);
       const imdbUrl = getImdbUrl(movie);
+      const cardUrl = isDiscover ? imdbUrl : radarrUrl;
+      const cardTooltip = isDiscover ? 'Click to view on IMDb (or click + Add to Radarr)' : 'Click to open in Radarr';
+
+      const sourceBadge = isDiscover
+        ? '<span class="badge-discover">Discover</span>'
+        : hasMixed || state.scope === 'mixed'
+          ? '<span class="badge-library">In Library</span>'
+          : '';
+
       const tagsHtml = (movie.tags || [])
         .map((t) => {
           const cls = t === 'ready-physical' ? 'ready' : t === 'wait-for-disk' ? 'wait' : '';
@@ -429,17 +629,52 @@ function renderMoviePicks(picks) {
       const sizeStr = formatFileSize(movie.sizeOnDisk, movie.sizeGB);
       const fileName = movie.fileName || '';
       const fileMetaHtml =
-        fileName || sizeStr
+        !isDiscover && (fileName || sizeStr)
           ? `<div class="file-meta" title="${escapeHtml(fileName || sizeStr)}"><span class="file-name">📄 ${escapeHtml(fileName || 'File')}</span>${sizeStr ? `<span class="file-size">${escapeHtml(sizeStr)}</span>` : ''}</div>`
           : '';
+
+      const ratingBtnsHtml = Array.from({ length: 10 }, (_, i) => {
+        const score = i + 1;
+        return `<button type="button" class="rate-btn" data-idx="${idx}" data-score="${score}">${score}</button>`;
+      }).join('');
+
+      const actionsRightHtml = isDiscover
+        ? `
+          <button type="button" class="btn btn-discover-add btn-sm btn-add-radarr" data-idx="${idx}" data-tmdb="${movie.tmdbId || ''}">+ Add to Radarr</button>
+          <button type="button" class="btn btn-secondary btn-sm btn-toggle-override" data-idx="${idx}" title="Choose custom Root Folder or Quality Profile">⚙</button>
+          <button type="button" class="btn btn-secondary btn-sm btn-open-rate" data-idx="${idx}">✓ Seen / Rate</button>
+        `
+        : `
+          <button type="button" class="btn btn-secondary btn-sm btn-skip" data-idx="${idx}" data-id="${movie.id}">Not tonight</button>
+          <button type="button" class="btn btn-secondary btn-sm btn-open-rate" data-idx="${idx}">✓ Watched / Rate</button>
+        `;
+
+      const overrideBoxHtml = isDiscover
+        ? `
+          <div class="add-override-box hidden" data-override-idx="${idx}">
+            <div class="add-override-row">
+              <select class="override-rf" data-idx="${idx}" title="Root Folder">${rfOpts || '<option value="">Default folder</option>'}</select>
+              <select class="override-qp" data-idx="${idx}" title="Quality Profile">${qpOpts || '<option value="">Default profile</option>'}</select>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+              <label class="checkbox-inline small">
+                <input type="checkbox" class="override-search" data-idx="${idx}" ${String(state.settings?.radarr_search_on_add ?? 'true') === 'true' ? 'checked' : ''} /> Search immediately
+              </label>
+              <button type="button" class="btn btn-primary btn-sm btn-add-radarr-custom" data-idx="${idx}">Add with these options</button>
+            </div>
+          </div>
+        `
+        : '';
+
       return `
-        <article class="movie-card" data-id="${movie.id}" data-radarr-url="${escapeHtml(radarrUrl)}" title="Click to open in Radarr">
+        <article class="movie-card ${isDiscover ? 'is-discover' : ''}" data-idx="${idx}" data-id="${movie.id || ''}" data-card-url="${escapeHtml(cardUrl)}" title="${escapeHtml(cardTooltip)}">
           <div class="movie-top">
             ${poster ? `<img class="poster" src="${escapeHtml(poster)}" alt="" loading="lazy" />` : `<div class="poster"></div>`}
             <div class="movie-info">
               <h3 class="movie-title">
                 <span class="movie-rank">#${idx + 1}</span>
-                <a class="radarr-link" href="${escapeHtml(radarrUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(movie.title)}</a>
+                ${sourceBadge}
+                <a class="radarr-link" href="${escapeHtml(cardUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(movie.title)}</a>
               </h3>
               <div class="movie-sub">${movie.year || ''} · ${formatRuntime(movie.runtime)} ${rating ? '· ' + rating : ''}</div>
               <div class="movie-sub">${escapeHtml((movie.genres || []).join(', '))}${dlDate ? ` · DL ${escapeHtml(dlDate)}` : ''}</div>
@@ -452,11 +687,16 @@ function renderMoviePicks(picks) {
             </div>
           </div>
           <p class="movie-pitch">${escapeHtml(pitch)}</p>
+          ${overrideBoxHtml}
+          <div class="rate-popover hidden" data-rate-idx="${idx}">
+            <span class="small muted" style="margin-right:4px;">Rate 1–10:</span>
+            ${ratingBtnsHtml}
+            <button type="button" class="rate-btn" data-idx="${idx}" data-score="">Just watched</button>
+          </div>
           <div class="movie-actions">
             <a class="btn btn-imdb btn-sm" href="${escapeHtml(imdbUrl)}" target="_blank" rel="noopener noreferrer">IMDb ↗</a>
             <div class="movie-actions-right">
-              <button type="button" class="btn btn-secondary btn-sm btn-skip" data-id="${movie.id}">Not tonight</button>
-              <button type="button" class="btn btn-secondary btn-sm btn-watched" data-id="${movie.id}" data-imdb="${escapeHtml(movie.imdbId || '')}" data-title="${escapeHtml(movie.title)}">✓ Mark Watched</button>
+              ${actionsRightHtml}
             </div>
           </div>
         </article>
@@ -466,8 +706,8 @@ function renderMoviePicks(picks) {
 
   $$('#picker-results .movie-card').forEach((card) => {
     card.addEventListener('click', (e) => {
-      if (e.target.closest('a, button, input, label')) return;
-      const url = card.dataset.radarrUrl;
+      if (e.target.closest('a, button, input, select, label, .add-override-box, .rate-popover')) return;
+      const url = card.dataset.cardUrl;
       if (url) window.open(url, '_blank', 'noopener,noreferrer');
     });
   });
@@ -475,23 +715,133 @@ function renderMoviePicks(picks) {
   $$('.btn-skip').forEach((btn) => {
     btn.addEventListener('click', () => {
       const id = Number(btn.dataset.id);
-      state.excludedIds.push(id);
+      if (id) state.excludedIds.push(id);
       state.currentPicks = state.currentPicks.filter((p) => p.movie.id !== id);
       btn.closest('.movie-card').remove();
       showToast('Skipped for tonight');
     });
   });
 
-  $$('.btn-watched').forEach((btn) => {
+  $$('.btn-open-rate').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const box = document.querySelector(`.rate-popover[data-rate-idx="${btn.dataset.idx}"]`);
+      if (box) box.classList.toggle('hidden');
+    });
+  });
+
+  $$('.rate-btn').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const id = Number(btn.dataset.id);
-      await api('/api/watched', {
+      const idx = Number(btn.dataset.idx);
+      const pick = state.currentPicks[idx];
+      if (!pick) return;
+      const score = btn.dataset.score ? Number(btn.dataset.score) : null;
+      const m = pick.movie;
+      try {
+        await api('/api/taste', {
+          method: 'POST',
+          body: {
+            radarrId: m.id || null,
+            tmdbId: m.tmdbId || null,
+            imdbId: m.imdbId || null,
+            title: m.title,
+            year: m.year || null,
+            genres: (m.genres || []).join(', '),
+            userRating: score
+          }
+        });
+        btn.closest('.movie-card')?.remove();
+        showToast(score ? `Rated "${m.title}" ${score}/10 & marked watched` : `Marked "${m.title}" as watched`);
+        await loadTasteHistory();
+      } catch (err) {
+        showToast(`Failed to save rating: ${err.message}`);
+      }
+    });
+  });
+
+  $$('.btn-toggle-override').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const box = document.querySelector(`.add-override-box[data-override-idx="${btn.dataset.idx}"]`);
+      if (box) box.classList.toggle('hidden');
+    });
+  });
+
+  async function addDiscoveredMovie(idx, customOpts = null) {
+    const pick = state.currentPicks[idx];
+    if (!pick || !pick.movie?.tmdbId) {
+      showToast('Missing TMDB ID for this movie');
+      return;
+    }
+    const card = document.querySelector(`.movie-card[data-idx="${idx}"]`);
+    const mainBtn = card?.querySelector('.btn-add-radarr');
+    const customBtn = card?.querySelector('.btn-add-radarr-custom');
+    if (mainBtn) {
+      mainBtn.disabled = true;
+      mainBtn.textContent = 'Adding…';
+    }
+    if (customBtn) customBtn.disabled = true;
+
+    try {
+      const res = await api('/api/radarr/add', {
         method: 'POST',
-        body: { radarrId: id, imdbId: btn.dataset.imdb, title: btn.dataset.title, watched: true }
+        body: {
+          tmdbId: pick.movie.tmdbId,
+          ...(customOpts || {})
+        }
       });
-      state.currentPicks = state.currentPicks.filter((p) => p.movie.id !== id);
-      btn.closest('.movie-card').remove();
-      showToast(`Marked "${btn.dataset.title}" as watched`);
+      const added = res.movie;
+      pick.source = 'library';
+      pick.movie = { ...pick.movie, ...added, inRadarr: true };
+      const newRadarrUrl = getRadarrMovieUrl(pick.movie);
+      if (card) {
+        card.classList.remove('is-discover');
+        card.dataset.cardUrl = newRadarrUrl;
+        card.title = 'Click to open in Radarr';
+        const titleLink = card.querySelector('.radarr-link');
+        if (titleLink) titleLink.href = newRadarrUrl;
+        const badge = card.querySelector('.badge-discover');
+        if (badge) {
+          badge.className = 'badge-library';
+          badge.textContent = 'In Radarr ✓';
+        }
+        card.querySelector('.add-override-box')?.classList.add('hidden');
+        card.querySelector('.btn-toggle-override')?.remove();
+      }
+      if (mainBtn) {
+        mainBtn.className = 'btn btn-accent btn-sm';
+        mainBtn.textContent = '✓ Open in Radarr';
+        mainBtn.disabled = false;
+        mainBtn.onclick = (e) => {
+          e.stopPropagation();
+          window.open(newRadarrUrl, '_blank', 'noopener,noreferrer');
+        };
+      }
+      showToast(`Added "${pick.movie.title}" to Radarr!`);
+      loadLibraryMeta();
+    } catch (err) {
+      showToast(`Add to Radarr failed: ${err.message}`);
+      if (mainBtn) {
+        mainBtn.disabled = false;
+        mainBtn.textContent = '+ Add to Radarr';
+      }
+      if (customBtn) customBtn.disabled = false;
+    }
+  }
+
+  $$('.btn-add-radarr').forEach((btn) => {
+    btn.addEventListener('click', () => addDiscoveredMovie(Number(btn.dataset.idx)));
+  });
+
+  $$('.btn-add-radarr-custom').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.idx);
+      const rf = document.querySelector(`.override-rf[data-idx="${idx}"]`)?.value || undefined;
+      const qp = document.querySelector(`.override-qp[data-idx="${idx}"]`)?.value || undefined;
+      const searchForMovie = document.querySelector(`.override-search[data-idx="${idx}"]`)?.checked;
+      addDiscoveredMovie(idx, {
+        rootFolderPath: rf,
+        qualityProfileId: qp ? Number(qp) : undefined,
+        searchForMovie
+      });
     });
   });
 }
@@ -526,6 +876,8 @@ async function sendChatMessage(overridePrompt = null) {
       method: 'POST',
       body: {
         messages: state.chatMessages,
+        scope: state.scope,
+        useTasteProfile: $('#chk-use-taste')?.checked !== false,
         availability: $('#picker-availability').value,
         genres: Array.from(state.selectedGenres),
         minRuntime: state.minRuntime,
@@ -534,12 +886,23 @@ async function sendChatMessage(overridePrompt = null) {
         maxYear: era.maxYear,
         excludeIds: state.excludedIds,
         count: state.pickCount,
-        currentPickIds: state.currentPicks.map((p) => p.movie.id)
+        currentPickIds: state.currentPicks.map((p) => p.movie.id).filter(Boolean),
+        currentPicks: state.currentPicks.map((p) => ({
+          id: p.movie.id || null,
+          title: p.movie.title,
+          year: p.movie.year,
+          source: p.source || 'library'
+        }))
       }
     });
 
     const compactPicks = data.updatePicks
-      ? (data.picks || []).map((p) => ({ id: p.movie.id, title: p.movie.title, year: p.movie.year }))
+      ? (data.picks || []).map((p) => ({
+          id: p.movie.id || null,
+          title: p.movie.title,
+          year: p.movie.year,
+          source: p.source || 'library'
+        }))
       : [];
 
     state.chatMessages.push({
