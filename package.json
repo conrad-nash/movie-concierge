@@ -1,0 +1,13 @@
+{
+  "name": "movie-concierge",
+  "version": "1.0.0",
+  "description": "Self-hosted Movie Night Picker and Disc Release Tracker for Radarr with Ollama & Gemini support",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "node-cron": "^3.0.3"
+  }
+}

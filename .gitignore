@@ -1,0 +1,8 @@
+# Secrets & local database
+.env
+data/
+
+# Dependencies & OS files
+node_modules/
+.DS_Store
+*.log

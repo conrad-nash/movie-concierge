@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Movie Concierge — Radarr Picker &amp; Disc Tracker</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">🎬</div>
+      <div>
+        <h1>Movie Concierge</h1>
+        <p class="subtitle">Radarr Movie Night Picker &amp; Physical Disc Tracker</p>
+      </div>
+    </div>
+    <div class="status-pills">
+      <span id="pill-llm" class="pill pill-muted">LLM: loading…</span>
+      <span id="pill-radarr" class="pill pill-muted">Radarr: loading…</span>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="picker">🍿 Movie Night Picker</button>
+    <button class="tab" data-tab="tracker">
+      💿 Disc Release Tracker
+      <span id="tracker-badge" class="badge hidden">0</span>
+    </button>
+    <button class="tab" data-tab="settings">⚙️ Settings</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: MOVIE NIGHT PICKER -->
+    <section id="tab-picker" class="panel active">
+      <div class="card filter-card">
+        <div class="chat-header">
+          <div>
+            <span class="chat-title">💬 Movie Concierge Chat</span>
+            <span class="muted small" style="margin-left:8px;">Chat interactively in the context of your Radarr library</span>
+          </div>
+          <div class="chat-header-actions">
+            <button type="button" id="btn-new-chat" class="btn btn-secondary btn-sm hidden">🗑 New Chat</button>
+          </div>
+        </div>
+
+        <div id="chat-thread" class="chat-thread">
+          <div class="chat-empty">
+            <div class="muted small">Ask for recommendations, refine results in follow-ups (<em>"something shorter"</em>, <em>"which of those has the best sound?"</em>, <em>"keep #1 and swap the rest"</em>), or try a starter:</div>
+            <div class="starter-chips">
+              <button type="button" class="chip starter-chip" data-prompt="Blockbuster sci-fi with great visuals">Blockbuster sci-fi</button>
+              <button type="button" class="chip starter-chip" data-prompt="Demo-worthy home theater sound design">Demo-worthy sound design</button>
+              <button type="button" class="chip starter-chip" data-prompt="Tense, gripping thriller I won't want to pause">Tense thriller</button>
+              <button type="button" class="chip starter-chip" data-prompt="What are the best 90s classics in my library?">Best 90s classics</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="mood-row">
+          <input
+            type="text"
+            id="picker-mood"
+            class="mood-input"
+            placeholder="Chat with your Movie Concierge… (e.g. tense sci-fi thriller, or follow up on picks below)"
+          />
+          <button id="btn-ai-pick" class="btn btn-primary">✨ Ask AI (5)</button>
+          <button id="btn-shuffle" class="btn btn-secondary" title="Instant local search (or random shuffle if input is empty)">⚡ Quick Match / Shuffle</button>
+        </div>
+
+        <div class="filter-grid">
+          <div class="field">
+            <label>Availability</label>
+            <select id="picker-availability">
+              <option value="ready" selected>Ready to watch (excludes wait-for-disk)</option>
+              <option value="ready-physical">Only tagged ready-physical</option>
+              <option value="all">All downloaded movies</option>
+              <option value="wait-for-disk">Only wait-for-disk</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label>Picks</label>
+            <div class="chip-row" id="count-chips">
+              <button type="button" class="chip active" data-count="5">5 picks</button>
+              <button type="button" class="chip" data-count="10">10 picks</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Duration</label>
+            <div class="chip-row" id="duration-chips">
+              <button type="button" class="chip active" data-min="0" data-max="0">Any</button>
+              <button type="button" class="chip" data-min="0" data-max="100">&lt; 1:40</button>
+              <button type="button" class="chip" data-min="0" data-max="120">&lt; 2:00</button>
+              <button type="button" class="chip" data-min="0" data-max="150">&lt; 2:30</button>
+              <button type="button" class="chip" data-min="0" data-max="180">&lt; 3:00</button>
+              <button type="button" class="chip" data-min="181" data-max="0">&gt; 3:00</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Era</label>
+            <select id="picker-era">
+              <option value="all">Any year</option>
+              <option value="recent">Recent (2024–2026)</option>
+              <option value="2020s">2020s</option>
+              <option value="2010s">2010s</option>
+              <option value="classic">Pre-2010</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field" style="margin-top: 12px;">
+          <div class="field-header">
+            <label>Genres <span id="selected-genre-count" class="muted"></span></label>
+            <div style="display:flex; gap:12px;">
+              <button type="button" id="btn-clear-genres" class="link-btn hidden">Clear genres</button>
+              <button type="button" id="btn-reset-filters" class="link-btn">Reset all filters</button>
+            </div>
+          </div>
+          <div id="genre-chips" class="chip-row">
+            <span class="muted">Loading genres from Radarr…</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="picker-meta" class="meta-bar hidden"></div>
+      <div id="picker-loading" class="loading-box hidden">
+        <div class="spinner"></div>
+        <div id="picker-loading-text">Asking your Movie Concierge…</div>
+      </div>
+      <div id="picker-results" class="movie-grid">
+        <div class="empty-state">
+          Start a chat above or set filters and hit <strong>Ask AI</strong> (or <strong>Quick Match / Shuffle</strong> for instant results).
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: DISC RELEASE TRACKER -->
+    <section id="tab-tracker" class="panel">
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-label">Tracked (Recent / Watchlist)</div>
+          <div id="stat-total" class="stat-value">0</div>
+        </div>
+        <div class="stat-card stat-ready">
+          <div class="stat-label">Ready to Watch</div>
+          <div id="stat-ready" class="stat-value">0</div>
+        </div>
+        <div class="stat-card stat-wait">
+          <div class="stat-label">Wait for Disc</div>
+          <div id="stat-wait" class="stat-value">0</div>
+        </div>
+        <div class="stat-card stat-pending">
+          <div class="stat-label">Pending Radarr Sync</div>
+          <div id="stat-pending" class="stat-value">0</div>
+        </div>
+      </div>
+
+      <div class="card toolbar">
+        <div class="toolbar-actions">
+          <button id="btn-scan-dry" class="btn btn-primary">🔍 Run Scan (Preview)</button>
+          <button id="btn-scan-sync" class="btn btn-secondary">🔄 Scan &amp; Sync Radarr</button>
+          <button id="btn-sync-pending" class="btn btn-accent">⬆️ Apply Pending Tags to Radarr</button>
+          <label class="checkbox-inline" title="Ignore 7-day cache (and 6-month cutoff on selected/single rescans) to force a live web check">
+            <input type="checkbox" id="chk-force-scan" /> Force fresh web check
+          </label>
+        </div>
+
+        <div class="tracker-search-row">
+          <input
+            type="text"
+            id="tracker-search"
+            class="tracker-search-input"
+            placeholder="Search any movie in your Radarr library (title, year, studio, quality, tag)…"
+          />
+          <button type="button" id="btn-clear-tracker-search" class="btn btn-secondary btn-sm hidden">✕ Clear</button>
+        </div>
+
+        <div class="tracker-subbar">
+          <div class="chip-row" id="tracker-filters">
+            <button class="chip active" data-filter="all">All</button>
+            <button class="chip" data-filter="wait">Wait for Disc</button>
+            <button class="chip" data-filter="nondisc">Non-Disc Only</button>
+            <button class="chip" data-filter="ready">Ready</button>
+            <button class="chip" data-filter="pending">Pending Sync</button>
+          </div>
+          <div id="tracker-search-status" class="muted small hidden"></div>
+        </div>
+
+        <div class="selection-bar" id="tracker-selection-bar">
+          <div class="selection-left">
+            <button type="button" id="btn-select-visible" class="link-btn">Select visible</button>
+            <span class="muted">·</span>
+            <button type="button" id="btn-clear-selection" class="link-btn">Clear selection</button>
+            <span id="selected-tracker-count" class="pill pill-muted">0 selected</span>
+          </div>
+          <div class="selection-actions">
+            <button type="button" id="btn-rescan-selected" class="btn btn-secondary btn-sm" disabled>↻ Rescan Selected</button>
+            <button type="button" id="btn-rescan-sync-selected" class="btn btn-primary btn-sm" disabled>🔄 Rescan &amp; Update Radarr</button>
+            <button type="button" id="btn-sync-selected" class="btn btn-accent btn-sm" disabled>⬆️ Sync Selected Tags</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="scan-progress" class="card progress-card hidden">
+        <div class="progress-header">
+          <strong id="progress-title">Scanning…</strong>
+          <span id="progress-count" class="muted">0 / 0</span>
+        </div>
+        <div class="progress-track">
+          <div id="progress-bar" class="progress-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <div id="tracker-list" class="verdict-list">
+        <div class="empty-state">
+          No scan run yet. Click <strong>Run Scan (Preview)</strong> to inspect your recent Radarr releases without changing any tags yet.
+        </div>
+      </div>
+
+      <details class="card history-details">
+        <summary>Recent Scan History</summary>
+        <div id="scan-history" class="history-list">
+          <p class="muted">No scans recorded yet.</p>
+        </div>
+      </details>
+    </section>
+
+    <!-- TAB 3: SETTINGS -->
+    <section id="tab-settings" class="panel">
+      <form id="settings-form" class="settings-grid">
+        <div class="card">
+          <h2>🤖 LLM Provider</h2>
+          <p class="muted small">Use local Ollama for $0/month, or switch to Gemini API anytime.</p>
+
+          <div class="field">
+            <label>Active Provider</label>
+            <select id="set-llm_provider">
+              <option value="ollama">Ollama (Local — $0/month)</option>
+              <option value="gemini">Google Gemini API</option>
+            </select>
+          </div>
+
+          <div id="ollama-settings" class="sub-box">
+            <div class="field">
+              <label>Ollama URL</label>
+              <div class="input-row">
+                <input type="text" id="set-ollama_url" placeholder="http://your-ollama-ip:11434" />
+                <button type="button" id="btn-load-ollama" class="btn btn-secondary btn-sm">Refresh Models</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>Ollama Model</label>
+              <select id="set-ollama_model"></select>
+              <div id="ollama-status" class="muted small"></div>
+            </div>
+          </div>
+
+          <div id="gemini-settings" class="sub-box hidden">
+            <div class="field">
+              <label>Gemini API Key</label>
+              <input type="password" id="set-gemini_api_key" placeholder="AIza..." autocomplete="off" />
+              <div class="muted small">Get a free/low-cost key from Google AI Studio (separate from consumer Google Pro).</div>
+            </div>
+            <div class="field">
+              <label>Gemini Model</label>
+              <select id="set-gemini_model">
+                <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (Cheapest)</option>
+                <option value="gemini-2.5-flash">gemini-2.5-flash (Best balance)</option>
+                <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+              </select>
+            </div>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="set-gemini_search_grounding" />
+              Enable native Google Search grounding for Disc Tracker
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>📡 Radarr Connection</h2>
+          <div class="field">
+            <label>Radarr URL</label>
+            <input type="text" id="set-radarr_url" placeholder="http://your-radarr-ip:7878" />
+          </div>
+          <div class="field">
+            <label>Radarr API Key</label>
+            <div class="input-row">
+              <input type="password" id="set-radarr_api_key" autocomplete="off" />
+              <button type="button" id="btn-test-radarr" class="btn btn-secondary btn-sm">Test</button>
+            </div>
+            <div id="radarr-test-status" class="muted small"></div>
+          </div>
+          <div class="three-col">
+            <div class="field">
+              <label>Ready Tag</label>
+              <input type="text" id="set-tag_ready" />
+            </div>
+            <div class="field">
+              <label>Wait Tag</label>
+              <input type="text" id="set-tag_wait" />
+            </div>
+            <div class="field">
+              <label>Check Tag</label>
+              <input type="text" id="set-tag_check" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>🗓️ Disc Tracker Rules &amp; Schedule</h2>
+          <div class="three-col">
+            <div class="field">
+              <label>Lookback (months)</label>
+              <input type="number" id="set-lookback_months" min="1" max="24" />
+            </div>
+            <div class="field">
+              <label>Give-Up Cutoff (months)</label>
+              <input type="number" id="set-giveup_months" min="1" max="18" />
+            </div>
+            <div class="field">
+              <label>Cache TTL (days)</label>
+              <input type="number" id="set-cache_ttl_days" min="1" max="60" />
+            </div>
+          </div>
+
+          <div class="three-col" style="margin-top: 10px;">
+            <div class="field">
+              <label>Auto Schedule</label>
+              <select id="set-schedule_mode">
+                <option value="weekly">Weekly</option>
+                <option value="daily">Daily</option>
+                <option value="off">Manual only</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Day (for Weekly)</label>
+              <select id="set-schedule_day">
+                <option value="0">Sunday</option>
+                <option value="1">Monday</option>
+                <option value="2">Tuesday</option>
+                <option value="3">Wednesday</option>
+                <option value="4">Thursday</option>
+                <option value="5">Friday</option>
+                <option value="6">Saturday</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Hour (0–23)</label>
+              <input type="number" id="set-schedule_hour" min="0" max="23" />
+            </div>
+          </div>
+
+          <label class="checkbox-inline" style="margin-top: 12px;">
+            <input type="checkbox" id="set-auto_sync_radarr" />
+            Automatically write tags back to Radarr on scheduled runs
+          </label>
+        </div>
+
+        <div class="card">
+          <h2>📋 Optional: Import IMDb Watched CSV</h2>
+          <p class="muted small">
+            Optional — only needed if you ever want to bulk-hide already-watched IMDb movies from the Movie Night Picker.
+          </p>
+          <div class="input-row">
+            <input type="file" id="imdb-file" accept=".csv,.html,.txt" />
+            <button type="button" id="btn-import-imdb" class="btn btn-secondary btn-sm">Import</button>
+          </div>
+          <div id="imdb-import-status" class="muted small" style="margin-top: 6px;"></div>
+        </div>
+
+        <div class="save-bar">
+          <button type="submit" class="btn btn-primary">💾 Save Settings</button>
+          <span id="settings-save-status" class="muted"></span>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
