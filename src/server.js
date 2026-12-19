@@ -344,6 +344,7 @@ app.get('/api/taste/search', async (req, res) => {
         imdbRating: src.imdbRating || m.imdbRating || null,
         rating: src.rating || m.rating || null,
         imdbVotes: src.imdbVotes || m.imdbVotes || 0,
+        tmdbVotes: src.tmdbVotes || m.tmdbVotes || 0,
         quality: owned?.quality || null,
         fileDateAdded: owned?.fileDateAdded || null,
         added: owned?.added || null,
@@ -411,18 +412,23 @@ app.get('/api/taste/search', async (req, res) => {
         return (b.year || 0) - (a.year || 0) || String(a.title).localeCompare(String(b.title));
       });
     } else if (q) {
+      const stripArticle = (s) => s.replace(/^(the|a|an)\s+/i, '').trim();
+      const qNoArt = stripArticle(qNorm);
       const scoreItem = (item) => {
         const t = normalizeTitleKey(item.title);
+        const tNoArt = stripArticle(t);
         let score = 0;
         if (item.imdbId && item.imdbId.toLowerCase() === qLower) score += 1000;
-        if (t === qNorm) score += 500;
-        else if (qNorm && t.startsWith(qNorm)) score += 260;
+        if (t === qNorm || (qNoArt && tNoArt === qNoArt)) score += 450;
+        else if (qNorm && (t.startsWith(qNorm) || (qNoArt && tNoArt.startsWith(qNoArt)))) score += 260;
         else if (qNorm && t.includes(qNorm)) score += 140;
-        if (item.inLibrary) score += 45;
-        else if (item.inRadarr) score += 20;
-        if (item.imdbVotes > 0) score += Math.min(Math.log10(item.imdbVotes + 1) * 12, 80);
-        if (item.rating) score += item.rating * 2;
-        if (item.posterUrl) score += 5;
+        if (item.inLibrary) score += 55;
+        else if (item.inRadarr) score += 25;
+        const votes = Math.max(Number(item.imdbVotes || 0), Number(item.tmdbVotes || 0) * 10);
+        if (votes > 0) score += Math.min(Math.log10(votes + 1) * 28, 180);
+        if (item.rating) score += item.rating * 4;
+        if (item.runtime > 0 && item.runtime < 40 && votes < 1000) score -= 80;
+        if (item.posterUrl) score += 10;
         return score;
       };
       items.sort((a, b) => scoreItem(b) - scoreItem(a) || (b.year || 0) - (a.year || 0));
