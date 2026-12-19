@@ -16,6 +16,6 @@ ENV DATA_DIR=/data
 EXPOSE 8787
 
 LABEL net.unraid.docker.webui="http://[IP]:[PORT:8787]/" \
-      net.unraid.docker.icon="https://raw.githubusercontent.com/conrad-nash/movie-concierge/main/public/favicon.svg"
+      net.unraid.docker.icon="https://raw.githubusercontent.com/conrad-nash/movie-concierge/main/public/icon.png"
 
 CMD ["node", "src/server.js"]
