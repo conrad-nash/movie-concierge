@@ -341,6 +341,7 @@ function upsertTasteEntry(entry) {
 
   let rowId;
   if (existing) {
+    const keepExistingRating = !entry.explicit_rating && userRating === null;
     db.prepare(`
       UPDATE taste_history SET
         radarr_id = COALESCE(?, radarr_id),
@@ -350,7 +351,7 @@ function upsertTasteEntry(entry) {
         year = COALESCE(?, year),
         genres = CASE WHEN ? != '' THEN ? ELSE genres END,
         directors = CASE WHEN ? != '' THEN ? ELSE directors END,
-        user_rating = COALESCE(?, user_rating),
+        user_rating = CASE WHEN ? = 1 THEN user_rating ELSE ? END,
         watched_at = ?,
         source = ?
       WHERE id = ?
@@ -364,6 +365,7 @@ function upsertTasteEntry(entry) {
       genres,
       directors,
       directors,
+      keepExistingRating ? 1 : 0,
       userRating,
       watchedAt,
       source,

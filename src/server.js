@@ -220,27 +220,276 @@ app.post('/api/watched', (req, res) => {
   res.json({ ok: true });
 });
 
+function normalizeTitleKey(t) {
+  return String(t || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function buildTasteLookup(items) {
+  const byRadarr = new Map();
+  const byTmdb = new Map();
+  const byImdb = new Map();
+  const byTitleYear = new Map();
+  const byTitle = new Map();
+
+  for (const item of items || []) {
+    if (item.radarr_id) byRadarr.set(Number(item.radarr_id), item);
+    if (item.tmdb_id) byTmdb.set(Number(item.tmdb_id), item);
+    if (item.imdb_id) byImdb.set(String(item.imdb_id).toLowerCase(), item);
+    const tk = normalizeTitleKey(item.title);
+    if (tk) {
+      if (item.year) byTitleYear.set(`${tk}|${item.year}`, item);
+      else if (!byTitle.has(tk)) byTitle.set(tk, item);
+    }
+  }
+
+  return function findMatch(movie) {
+    if (!movie) return null;
+    if (movie.radarrId && byRadarr.has(Number(movie.radarrId))) return byRadarr.get(Number(movie.radarrId));
+    if (movie.id && byRadarr.has(Number(movie.id))) return byRadarr.get(Number(movie.id));
+    if (movie.tmdbId && byTmdb.has(Number(movie.tmdbId))) return byTmdb.get(Number(movie.tmdbId));
+    if (movie.imdbId && byImdb.has(String(movie.imdbId).toLowerCase())) {
+      return byImdb.get(String(movie.imdbId).toLowerCase());
+    }
+    const tk = normalizeTitleKey(movie.title);
+    if (tk && movie.year && byTitleYear.has(`${tk}|${movie.year}`)) return byTitleYear.get(`${tk}|${movie.year}`);
+    if (tk && byTitle.has(tk)) return byTitle.get(tk);
+    return null;
+  };
+}
+
 app.get('/api/taste', (req, res) => {
   const items = db.getTasteHistory();
   const ratedCount = items.filter((i) => Number(i.user_rating || 0) > 0).length;
   res.json({ items, total: items.length, ratedCount });
 });
 
-app.post('/api/taste', (req, res) => {
+app.get('/api/taste/search', async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    const rawScope = String(req.query.scope || 'all').toLowerCase();
+    const scope = ['all', 'library', 'outside'].includes(rawScope) ? rawScope : 'all';
+    const unratedOnly = String(req.query.unratedOnly || 'false') === 'true';
+
+    const s = db.getSettings();
+    const tasteItems = db.getTasteHistory();
+    const findTaste = buildTasteLookup(tasteItems);
+
+    let radarrMovies = [];
+    let lookupWarning = null;
+    try {
+      radarrMovies = await radarr.getMovies(s.radarr_url, s.radarr_api_key, false);
+    } catch (err) {
+      lookupWarning = `Radarr library unavailable (${err.message})`;
+    }
+
+    const radarrByTmdb = new Map();
+    const radarrByImdb = new Map();
+    const radarrByTitleYear = new Map();
+    for (const m of radarrMovies) {
+      if (m.tmdbId) radarrByTmdb.set(Number(m.tmdbId), m);
+      if (m.imdbId) radarrByImdb.set(String(m.imdbId).toLowerCase(), m);
+      const tk = normalizeTitleKey(m.title);
+      if (tk && m.year) radarrByTitleYear.set(`${tk}|${m.year}`, m);
+    }
+
+    const qLower = q.toLowerCase();
+    const qNorm = normalizeTitleKey(q);
+    const matchesQueryLocal = (m) => {
+      if (!q) return true;
+      const hay = [
+        m.title,
+        m.originalTitle,
+        m.year,
+        m.studio,
+        m.imdbId,
+        m.tmdbId ? `tmdb:${m.tmdbId}` : '',
+        ...(m.genres || [])
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(qLower) || (qNorm && normalizeTitleKey(m.title).includes(qNorm));
+    };
+
+    const formatCandidate = (m, inRadarrOverride = null) => {
+      const owned =
+        (m.tmdbId && radarrByTmdb.get(Number(m.tmdbId))) ||
+        (m.imdbId && radarrByImdb.get(String(m.imdbId).toLowerCase())) ||
+        (m.title && m.year && radarrByTitleYear.get(`${normalizeTitleKey(m.title)}|${m.year}`)) ||
+        null;
+      const src = owned || m;
+      const taste = findTaste({
+        radarrId: owned?.id || (m.inRadarr ? m.id : null),
+        tmdbId: src.tmdbId || m.tmdbId,
+        imdbId: src.imdbId || m.imdbId,
+        title: src.title || m.title,
+        year: src.year || m.year
+      });
+      const inRadarr = inRadarrOverride !== null ? Boolean(inRadarrOverride) : Boolean(owned || m.inRadarr);
+      const hasFile = Boolean(owned ? owned.hasFile : m.hasFile);
+      return {
+        radarrId: owned?.id || (inRadarr ? m.id || null : null),
+        tmdbId: src.tmdbId || m.tmdbId || null,
+        imdbId: src.imdbId || m.imdbId || null,
+        title: src.title || m.title || 'Unknown',
+        titleSlug: src.titleSlug || m.titleSlug || (src.tmdbId ? String(src.tmdbId) : null),
+        year: src.year || m.year || null,
+        runtime: src.runtime || m.runtime || 0,
+        genres: src.genres?.length ? src.genres : m.genres || [],
+        overview: src.overview || m.overview || '',
+        posterUrl: src.posterUrl || m.posterUrl || null,
+        imdbRating: src.imdbRating || m.imdbRating || null,
+        rating: src.rating || m.rating || null,
+        imdbVotes: src.imdbVotes || m.imdbVotes || 0,
+        quality: owned?.quality || null,
+        fileDateAdded: owned?.fileDateAdded || null,
+        added: owned?.added || null,
+        inRadarr,
+        inLibrary: hasFile,
+        tasteId: taste?.id || null,
+        userRating: taste?.user_rating ?? null,
+        watched: Boolean(taste),
+        watchedAt: taste?.watched_at || null
+      };
+    };
+
+    const dedup = new Map();
+    const addCandidate = (cand) => {
+      const key = cand.tmdbId
+        ? `tmdb:${cand.tmdbId}`
+        : cand.imdbId
+          ? `imdb:${String(cand.imdbId).toLowerCase()}`
+          : cand.radarrId
+            ? `radarr:${cand.radarrId}`
+            : `title:${normalizeTitleKey(cand.title)}|${cand.year || ''}`;
+      const existing = dedup.get(key);
+      if (!existing || (!existing.inLibrary && cand.inLibrary) || (!existing.inRadarr && cand.inRadarr)) {
+        dedup.set(key, cand);
+      }
+    };
+
+    // 1. Local Radarr library matches
+    if (scope !== 'outside') {
+      for (const m of radarrMovies) {
+        if (!matchesQueryLocal(m)) continue;
+        const cand = formatCandidate(m, true);
+        if (unratedOnly && cand.watched) continue;
+        addCandidate(cand);
+      }
+    }
+
+    // 2. External TMDB lookup via Radarr (when query has >= 2 chars)
+    if (scope !== 'library' && q.length >= 2) {
+      try {
+        const lookupTerm = /^tt\d{6,10}$/i.test(q) ? `imdb:${q.toLowerCase()}` : q;
+        const externalRows = await radarr.lookupMovie(s.radarr_url, s.radarr_api_key, lookupTerm);
+        for (const m of externalRows) {
+          const cand = formatCandidate(m);
+          if (scope === 'outside' && cand.inLibrary) continue;
+          if (unratedOnly && cand.watched) continue;
+          addCandidate(cand);
+        }
+      } catch (err) {
+        lookupWarning = lookupWarning
+          ? `${lookupWarning}; TMDB lookup failed (${err.message})`
+          : `TMDB lookup unavailable (${err.message})`;
+      }
+    }
+
+    const items = Array.from(dedup.values());
+
+    if (!q && scope === 'library') {
+      // Browse mode: show most recently downloaded / added movies first
+      items.sort((a, b) => {
+        if (a.inLibrary !== b.inLibrary) return a.inLibrary ? -1 : 1;
+        const da = Date.parse(a.fileDateAdded || a.added || '') || 0;
+        const dbDate = Date.parse(b.fileDateAdded || b.added || '') || 0;
+        if (da !== dbDate) return dbDate - da;
+        return (b.year || 0) - (a.year || 0) || String(a.title).localeCompare(String(b.title));
+      });
+    } else if (q) {
+      const scoreItem = (item) => {
+        const t = normalizeTitleKey(item.title);
+        let score = 0;
+        if (item.imdbId && item.imdbId.toLowerCase() === qLower) score += 1000;
+        if (t === qNorm) score += 500;
+        else if (qNorm && t.startsWith(qNorm)) score += 260;
+        else if (qNorm && t.includes(qNorm)) score += 140;
+        if (item.inLibrary) score += 45;
+        else if (item.inRadarr) score += 20;
+        if (item.imdbVotes > 0) score += Math.min(Math.log10(item.imdbVotes + 1) * 12, 80);
+        if (item.rating) score += item.rating * 2;
+        if (item.posterUrl) score += 5;
+        return score;
+      };
+      items.sort((a, b) => scoreItem(b) - scoreItem(a) || (b.year || 0) - (a.year || 0));
+    }
+
+    res.json({
+      ok: true,
+      query: q,
+      scope,
+      total: items.length,
+      items: items.slice(0, 40),
+      lookupWarning
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/taste', async (req, res) => {
   try {
     const b = req.body || {};
     if (!b.title && !b.radarrId && !b.imdbId) {
       return res.status(400).json({ error: 'title, radarrId, or imdbId is required' });
     }
+
+    let radarrId = b.radarrId || b.radarr_id || null;
+    let tmdbId = b.tmdbId || b.tmdb_id || null;
+    let imdbId = b.imdbId || b.imdb_id || null;
+    let title = b.title || '';
+    let year = b.year || null;
+    let genres = b.genres || '';
+
+    // Auto-enrich from cached Radarr library if radarrId wasn't provided
+    if (!radarrId) {
+      try {
+        const s = db.getSettings();
+        const movies = await radarr.getMovies(s.radarr_url, s.radarr_api_key, false);
+        const tk = normalizeTitleKey(title);
+        const match = movies.find((m) => {
+          if (tmdbId && m.tmdbId && Number(m.tmdbId) === Number(tmdbId)) return true;
+          if (imdbId && m.imdbId && m.imdbId.toLowerCase() === String(imdbId).toLowerCase()) return true;
+          if (tk && normalizeTitleKey(m.title) === tk && (!year || Number(m.year) === Number(year))) return true;
+          return false;
+        });
+        if (match) {
+          radarrId = match.id;
+          tmdbId = tmdbId || match.tmdbId || null;
+          imdbId = imdbId || match.imdbId || null;
+          title = title || match.title;
+          year = year || match.year || null;
+          genres = genres || (match.genres || []).join(', ');
+        }
+      } catch {
+        // Radarr optional for saving ratings directly to DB
+      }
+    }
+
     const saved = db.upsertTasteEntry({
-      radarr_id: b.radarrId || b.radarr_id || null,
-      tmdb_id: b.tmdbId || b.tmdb_id || null,
-      imdb_id: b.imdbId || b.imdb_id || null,
-      title: b.title || 'Unknown',
-      year: b.year || null,
-      genres: b.genres || '',
+      radarr_id: radarrId,
+      tmdb_id: tmdbId,
+      imdb_id: imdbId,
+      title: title || 'Unknown',
+      year,
+      genres,
       directors: b.directors || '',
       user_rating: b.userRating ?? b.user_rating ?? null,
+      explicit_rating: Boolean(b.explicitRating ?? b.explicit_rating),
       source: b.source || 'app'
     });
     res.json({ ok: true, item: saved });

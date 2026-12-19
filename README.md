@@ -13,6 +13,12 @@ Self-hosted **Movie Night Picker** & **Physical Disc Release Tracker** for [Rada
 - **Personal Taste Profile & 1–10 Ratings:** Rate movies 1–10 as you mark them watched (on both Library and Discover cards), or bulk-import a rated CSV (`Title, Year, Rating` or IMDb Ratings export). Your ratings personalize future picks and automatically hide watched films—with a one-click toggle to turn off when picking for guests.
 - **Quick Links & File Details:** Library cards show filename, file size, quality, HDR/audio specs, and download date. Click any library movie to open it in Radarr, or click **IMDb ↗** on any card.
 
+### ⭐ My Ratings & Taste Profile
+- **Find & Rate Any Movie (Library + TMDB):** Search movies in your Radarr library or anywhere on TMDB (by title, year, or IMDb ID like `tt0133093`) and click **1–10** (or **Watched**) to save directly to your ratings database.
+- **Browse Unrated Library & Manual Entry:** Quickly browse unrated movies in your Radarr library (newest first) or add any movie manually even offline.
+- **Quick-Rate Anywhere:** Also includes inline **★ Rate** buttons on movies in the **Disc Release Tracker** tab and Picker cards.
+- **Browse, Filter, Import & Export:** Filter your saved ratings by score tier (`8–10`, `5–7`, `1–4`, `Unrated`) or library status, sort by date/score/title/year, edit scores inline, and import/export CSVs.
+
 ### 💿 Disc Release Tracker
 - **Two-Stage Release Evaluation:** Checks recent non-disc downloads (and movies tagged `wait-for-disk` / `check-physical`) using free deterministic rules first, then public web search + LLM reasoning to decide whether to wait for an upcoming 4K/Blu-ray disc (`wait-for-disk`) or watch now (`ready-physical`).
 - **Full-Library Search:** Search across your entire Radarr library to inspect any movie's current quality, filename, file size, tags, and release dates.

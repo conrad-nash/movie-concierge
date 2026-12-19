@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Movie Concierge — Radarr Picker &amp; Disc Tracker</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1" />
-  <link rel="stylesheet" href="/styles.css?v=2" />
+  <link rel="stylesheet" href="/styles.css?v=3" />
 </head>
 <body>
   <header class="topbar">
@@ -27,6 +27,10 @@
     <button class="tab" data-tab="tracker">
       💿 Disc Release Tracker
       <span id="tracker-badge" class="badge hidden">0</span>
+    </button>
+    <button class="tab" data-tab="ratings">
+      ⭐ My Ratings
+      <span id="ratings-badge" class="badge badge-gold hidden">0</span>
     </button>
     <button class="tab" data-tab="settings">⚙️ Settings</button>
   </nav>
@@ -241,7 +245,146 @@
       </details>
     </section>
 
-    <!-- TAB 3: SETTINGS -->
+    <!-- TAB 3: MY RATINGS -->
+    <section id="tab-ratings" class="panel">
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-label">Saved / Watched</div>
+          <div id="stat-ratings-total" class="stat-value">0</div>
+        </div>
+        <div class="stat-card stat-pending">
+          <div class="stat-label">Rated (1–10)</div>
+          <div id="stat-ratings-rated" class="stat-value">0</div>
+        </div>
+        <div class="stat-card stat-ready">
+          <div class="stat-label">Favorites (8–10 ★)</div>
+          <div id="stat-ratings-favs" class="stat-value">0</div>
+        </div>
+        <div class="stat-card stat-wait">
+          <div class="stat-label">Average Rating</div>
+          <div id="stat-ratings-avg" class="stat-value">—</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="field-header" style="margin-bottom: 10px;">
+          <div>
+            <h2 style="margin: 0;">🔍 Find &amp; Rate Any Movie</h2>
+            <p class="muted small" style="margin: 2px 0 0;">Search your Radarr library or any movie on TMDB and click 1–10 to save directly to your ratings database.</p>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" id="btn-browse-unrated" class="btn btn-secondary btn-sm">📋 Browse Unrated Library</button>
+            <button type="button" id="btn-toggle-manual-rate" class="btn btn-secondary btn-sm">✏️ Add Manually</button>
+          </div>
+        </div>
+
+        <div class="tracker-search-row" style="margin-bottom: 10px;">
+          <input
+            type="text"
+            id="ratings-search-input"
+            class="tracker-search-input"
+            placeholder="Search any movie by title, year, or IMDb ID (e.g. Interstellar, Heat 1995, tt0133093)…"
+          />
+          <button type="button" id="btn-ratings-search" class="btn btn-primary">🔍 Search</button>
+          <button type="button" id="btn-ratings-clear" class="btn btn-secondary btn-sm hidden">✕ Clear</button>
+        </div>
+
+        <div class="tracker-subbar">
+          <div class="chip-row" id="ratings-scope-chips">
+            <button type="button" class="chip active" data-scope="all">🌐 Library + TMDB</button>
+            <button type="button" class="chip" data-scope="library">🏠 My Library</button>
+            <button type="button" class="chip" data-scope="outside">🌍 Outside Library</button>
+          </div>
+          <div id="ratings-search-status" class="muted small hidden"></div>
+        </div>
+
+        <form id="manual-rate-box" class="sub-box manual-rate-form hidden">
+          <div class="field-header" style="margin-bottom: 8px;">
+            <strong class="small">Add Rating Manually (works offline or for any title)</strong>
+            <button type="button" id="btn-close-manual-rate" class="link-btn">Close</button>
+          </div>
+          <div class="manual-rate-grid">
+            <input type="text" id="manual-title" placeholder="Movie title (required)" required />
+            <input type="number" id="manual-year" placeholder="Year (e.g. 2023)" min="1888" max="2035" />
+            <input type="text" id="manual-genres" placeholder="Genres (optional, e.g. Action, Sci-Fi)" />
+            <select id="manual-rating" aria-label="Rating">
+              <option value="10">10 / 10</option>
+              <option value="9">9 / 10</option>
+              <option value="8" selected>8 / 10</option>
+              <option value="7">7 / 10</option>
+              <option value="6">6 / 10</option>
+              <option value="5">5 / 10</option>
+              <option value="4">4 / 10</option>
+              <option value="3">3 / 10</option>
+              <option value="2">2 / 10</option>
+              <option value="1">1 / 10</option>
+              <option value="">Watched (no score)</option>
+            </select>
+            <button type="submit" class="btn btn-primary btn-sm">💾 Save Rating</button>
+          </div>
+        </form>
+
+        <div id="ratings-search-results" class="rate-search-grid hidden"></div>
+      </div>
+
+      <div class="card">
+        <div class="field-header" style="margin-bottom: 12px;">
+          <div>
+            <h2 style="margin: 0;">⭐ Your Ratings Database <span id="ratings-db-count" class="muted small"></span></h2>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" id="btn-toggle-ratings-csv" class="btn btn-secondary btn-sm">⬆ Import CSV</button>
+            <button type="button" id="btn-export-ratings-csv" class="btn btn-secondary btn-sm">⬇ Export CSV</button>
+          </div>
+        </div>
+
+        <div id="ratings-csv-box" class="sub-box hidden" style="margin-bottom: 12px;">
+          <p class="muted small" style="margin: 0 0 8px;">
+            Upload an IMDb Ratings export or a simple <code>Title, Year, Rating</code> CSV to bulk-add ratings.
+          </p>
+          <div class="input-row">
+            <input type="file" id="ratings-csv-file" accept=".csv,.txt" />
+            <button type="button" id="btn-ratings-import-csv" class="btn btn-primary btn-sm">Import CSV</button>
+          </div>
+          <div id="ratings-csv-status" class="muted small" style="margin-top: 6px;"></div>
+        </div>
+
+        <div class="ratings-db-toolbar">
+          <input
+            type="text"
+            id="ratings-db-filter"
+            class="tracker-search-input"
+            placeholder="Filter your saved movies by title, year, genre…"
+          />
+          <select id="ratings-db-sort" class="ratings-sort-select" aria-label="Sort ratings">
+            <option value="recent">Sort: Recently Added / Rated</option>
+            <option value="rating-desc">Sort: Highest Rated</option>
+            <option value="rating-asc">Sort: Lowest Rated</option>
+            <option value="title-asc">Sort: Title (A–Z)</option>
+            <option value="year-desc">Sort: Year (Newest)</option>
+          </select>
+        </div>
+
+        <div class="chip-row" id="ratings-db-chips" style="margin: 10px 0 12px;">
+          <button type="button" class="chip active" data-filter="all">All</button>
+          <button type="button" class="chip" data-filter="favs">★ 8–10</button>
+          <button type="button" class="chip" data-filter="mid">★ 5–7</button>
+          <button type="button" class="chip" data-filter="low">★ 1–4</button>
+          <button type="button" class="chip" data-filter="unrated">Unrated</button>
+          <button type="button" class="chip" data-filter="library">🏠 In Library</button>
+          <button type="button" class="chip" data-filter="outside">🌍 Outside Library</button>
+        </div>
+
+        <div id="ratings-db-list" class="ratings-db-list">
+          <p class="muted small">No watched or rated movies yet.</p>
+        </div>
+        <div id="ratings-show-more-wrap" class="hidden" style="margin-top: 12px; text-align: center;">
+          <button type="button" id="btn-ratings-show-more" class="btn btn-secondary btn-sm">Show more</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: SETTINGS -->
     <section id="tab-settings" class="panel">
       <form id="settings-form" class="settings-grid">
         <div class="card">
@@ -394,9 +537,12 @@
         </div>
 
         <div class="card">
-          <h2>⭐ Watched History &amp; Taste Profile</h2>
+          <div class="field-header" style="margin-bottom: 6px;">
+            <h2 style="margin: 0;">⭐ Watched History &amp; Taste Profile</h2>
+            <button type="button" id="btn-goto-ratings" class="btn btn-secondary btn-sm">Open ⭐ My Ratings →</button>
+          </div>
           <p class="muted small">
-            Rate movies 1–10 as you mark them watched in the Picker, or upload a CSV (IMDb Ratings export or a simple <code>Title, Year, Rating</code> CSV). Rated movies personalize AI picks and hide watched films automatically.
+            Search and rate any movie (in your library or outside) in the <strong>⭐ My Ratings</strong> tab, or upload a CSV here (IMDb Ratings export or <code>Title, Year, Rating</code>). Rated movies personalize AI picks and hide watched films automatically.
           </p>
           <div class="input-row">
             <input type="file" id="imdb-file" accept=".csv,.txt" />
@@ -405,7 +551,7 @@
           <div id="imdb-import-status" class="muted small" style="margin-top: 6px;"></div>
 
           <div class="taste-list-header">
-            <strong class="small">Your Watched &amp; Rated Movies <span id="taste-list-count" class="muted"></span></strong>
+            <strong class="small">Recent Watched &amp; Rated Movies <span id="taste-list-count" class="muted"></span></strong>
           </div>
           <div id="taste-list" class="taste-list">
             <p class="muted small">No watched or rated movies yet.</p>
@@ -421,6 +567,6 @@
   </main>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js"></script>
+  <script src="/app.js?v=3"></script>
 </body>
 </html>

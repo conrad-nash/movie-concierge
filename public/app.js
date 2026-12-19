@@ -2,6 +2,15 @@ const state = {
   settings: null,
   radarrOptions: { rootFolders: [], qualityProfiles: [] },
   tasteItems: [],
+  ratingsScope: 'all',
+  ratingsSearchQuery: '',
+  ratingsSearchResults: [],
+  ratingsSearchTimer: null,
+  ratingsBrowseUnrated: false,
+  ratingsDbFilterText: '',
+  ratingsDbTier: 'all',
+  ratingsDbSort: 'recent',
+  ratingsDbLimit: 100,
   selectedGenres: new Set(),
   scope: 'library',
   pickCount: 5,
@@ -87,19 +96,25 @@ async function api(path, options = {}) {
 }
 
 // --- Tabs ---
+function switchTab(tabName) {
+  $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
+  $$('.panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tabName}`));
+  if (tabName === 'tracker') loadTracker();
+  if (tabName === 'ratings') {
+    loadTasteHistory();
+    $('#ratings-search-input')?.focus();
+  }
+  if (tabName === 'settings') {
+    loadTasteHistory();
+    loadRadarrOptions();
+  }
+}
+
 $$('.tab').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    $$('.tab').forEach((b) => b.classList.remove('active'));
-    $$('.panel').forEach((p) => p.classList.remove('active'));
-    btn.classList.add('active');
-    $(`#tab-${btn.dataset.tab}`).classList.add('active');
-    if (btn.dataset.tab === 'tracker') loadTracker();
-    if (btn.dataset.tab === 'settings') {
-      loadTasteHistory();
-      loadRadarrOptions();
-    }
-  });
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
+
+$('#btn-goto-ratings')?.addEventListener('click', () => switchTab('ratings'));
 
 // --- Init ---
 async function init() {
@@ -180,6 +195,32 @@ async function loadRadarrOptions() {
 
 $('#btn-load-radarr-opts').addEventListener('click', loadRadarrOptions);
 
+function normalizeTitleKeyClient(t) {
+  return String(t || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function findTasteEntryForMovie(movie) {
+  if (!movie || !state.tasteItems.length) return null;
+  const rId = Number(movie.radarrId || movie.radarr_id || movie.id || 0);
+  const tmdbId = Number(movie.tmdbId || movie.tmdb_id || 0);
+  const imdbId = String(movie.imdbId || movie.imdb_id || '').toLowerCase();
+  const tk = normalizeTitleKeyClient(movie.title);
+  const yr = Number(movie.year || 0);
+
+  for (const item of state.tasteItems) {
+    if (rId && Number(item.radarr_id) === rId) return item;
+    if (tmdbId && Number(item.tmdb_id) === tmdbId) return item;
+    if (imdbId && String(item.imdb_id || '').toLowerCase() === imdbId) return item;
+    if (tk && normalizeTitleKeyClient(item.title) === tk && (!yr || !item.year || Number(item.year) === yr)) {
+      return item;
+    }
+  }
+  return null;
+}
+
 async function loadTasteHistory() {
   try {
     const res = await api('/api/taste');
@@ -196,74 +237,627 @@ async function loadTasteHistory() {
           : '★ Use my ratings';
     }
 
+    const ratingsBadge = $('#ratings-badge');
+    if (ratingsBadge) {
+      if (total > 0) {
+        ratingsBadge.textContent = String(ratedCount > 0 ? ratedCount : total);
+        ratingsBadge.classList.remove('hidden');
+      } else {
+        ratingsBadge.classList.add('hidden');
+      }
+    }
+
+    renderRatingsStats();
+    renderRatingsDbList();
+    syncRatingsSearchStateWithTaste();
+
+    // Also refresh Settings compact list
     const countEl = $('#taste-list-count');
     if (countEl) {
       countEl.textContent = total ? `(${total} total · ${ratedCount} rated)` : '';
     }
 
     const listEl = $('#taste-list');
-    if (!listEl) return;
-    if (!state.tasteItems.length) {
-      listEl.innerHTML = '<p class="muted small">No watched or rated movies yet. Rate movies as you watch them in the Picker or upload a CSV above.</p>';
-      return;
+    if (listEl) {
+      if (!state.tasteItems.length) {
+        listEl.innerHTML = '<p class="muted small">No watched or rated movies yet. Add ratings in the ⭐ My Ratings tab or upload a CSV above.</p>';
+      } else {
+        listEl.innerHTML = state.tasteItems
+          .slice(0, 50)
+          .map((item) => {
+            const opts = ['<option value="">No rating</option>']
+              .concat(
+                Array.from({ length: 10 }, (_, idx) => {
+                  const v = 10 - idx;
+                  return `<option value="${v}" ${Number(item.user_rating) === v ? 'selected' : ''}>${v}/10</option>`;
+                })
+              )
+              .join('');
+            return `
+              <div class="taste-row" data-id="${item.id}">
+                <div>
+                  <strong>${escapeHtml(item.title)}</strong>
+                  ${item.year ? `<span class="muted">(${item.year})</span>` : ''}
+                </div>
+                <div class="taste-row-controls">
+                  <select class="taste-rating-select" data-id="${item.id}" aria-label="Rating">${opts}</select>
+                  <button type="button" class="btn btn-secondary btn-sm btn-del-taste" data-id="${item.id}" title="Remove">✕</button>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
+        $$('#taste-list .taste-rating-select').forEach((sel) => {
+          sel.addEventListener('change', async () => {
+            try {
+              await api(`/api/taste/${sel.dataset.id}`, {
+                method: 'PUT',
+                body: { userRating: sel.value ? Number(sel.value) : null }
+              });
+              showToast(sel.value ? `Updated rating to ${sel.value}/10` : 'Cleared rating');
+              await loadTasteHistory();
+            } catch (err) {
+              showToast(`Error: ${err.message}`);
+            }
+          });
+        });
+
+        $$('#taste-list .btn-del-taste').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            try {
+              await api(`/api/taste/${btn.dataset.id}`, { method: 'DELETE' });
+              showToast('Removed from ratings database');
+              await loadTasteHistory();
+            } catch (err) {
+              showToast(`Error: ${err.message}`);
+            }
+          });
+        });
+      }
     }
 
-    listEl.innerHTML = state.tasteItems
-      .slice(0, 150)
-      .map((item) => {
-        const opts = ['<option value="">No rating</option>']
-          .concat(
-            Array.from({ length: 10 }, (_, idx) => {
-              const v = 10 - idx;
-              return `<option value="${v}" ${Number(item.user_rating) === v ? 'selected' : ''}>${v}/10</option>`;
-            })
-          )
-          .join('');
-        return `
-          <div class="taste-row" data-id="${item.id}">
-            <div>
-              <strong>${escapeHtml(item.title)}</strong>
-              ${item.year ? `<span class="muted">(${item.year})</span>` : ''}
-            </div>
-            <div class="taste-row-controls">
-              <select class="taste-rating-select" data-id="${item.id}" aria-label="Rating">${opts}</select>
-              <button type="button" class="btn btn-secondary btn-sm btn-del-taste" data-id="${item.id}" title="Remove">✕</button>
-            </div>
-          </div>
-        `;
-      })
-      .join('');
-
-    $$('.taste-rating-select').forEach((sel) => {
-      sel.addEventListener('change', async () => {
-        try {
-          await api(`/api/taste/${sel.dataset.id}`, {
-            method: 'PUT',
-            body: { userRating: sel.value ? Number(sel.value) : null }
-          });
-          showToast(sel.value ? `Updated rating to ${sel.value}/10` : 'Cleared rating');
-          await loadTasteHistory();
-        } catch (err) {
-          showToast(`Error: ${err.message}`);
-        }
-      });
-    });
-
-    $$('.btn-del-taste').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        try {
-          await api(`/api/taste/${btn.dataset.id}`, { method: 'DELETE' });
-          showToast('Removed from watched history');
-          await loadTasteHistory();
-        } catch (err) {
-          showToast(`Error: ${err.message}`);
-        }
-      });
-    });
+    // Keep Tracker tab rate pills fresh if Tracker has rendered items
+    if (state.verdicts.length > 0 || (state.trackerSearchQuery && state.trackerSearchResults)) {
+      renderVerdicts();
+    }
   } catch {
     // ignore
   }
 }
+
+function renderRatingsStats() {
+  const items = state.tasteItems || [];
+  const rated = items.filter((i) => Number(i.user_rating || 0) > 0);
+  const favs = rated.filter((i) => Number(i.user_rating) >= 8);
+  const avg = rated.length
+    ? (rated.reduce((sum, i) => sum + Number(i.user_rating), 0) / rated.length).toFixed(1)
+    : '—';
+
+  const setTxt = (id, val) => {
+    const el = $(id);
+    if (el) el.textContent = String(val);
+  };
+  setTxt('#stat-ratings-total', items.length);
+  setTxt('#stat-ratings-rated', rated.length);
+  setTxt('#stat-ratings-favs', favs.length);
+  setTxt('#stat-ratings-avg', rated.length ? `${avg} / 10` : '—');
+}
+
+function syncRatingsSearchStateWithTaste() {
+  if (!state.ratingsSearchResults.length) return;
+  for (const item of state.ratingsSearchResults) {
+    const match = findTasteEntryForMovie(item);
+    item.tasteId = match?.id || null;
+    item.userRating = match?.user_rating ?? null;
+    item.watched = Boolean(match);
+    item.watchedAt = match?.watched_at || null;
+  }
+  renderRatingsSearchResults();
+}
+
+function renderRatingsDbList() {
+  const listEl = $('#ratings-db-list');
+  const countEl = $('#ratings-db-count');
+  const moreWrap = $('#ratings-show-more-wrap');
+  if (!listEl) return;
+
+  const q = state.ratingsDbFilterText.trim().toLowerCase();
+  const tier = state.ratingsDbTier;
+  const sort = state.ratingsDbSort;
+
+  const filtered = (state.tasteItems || []).filter((item) => {
+    const score = Number(item.user_rating || 0);
+    if (tier === 'favs' && score < 8) return false;
+    if (tier === 'mid' && (score < 5 || score > 7)) return false;
+    if (tier === 'low' && (score < 1 || score > 4)) return false;
+    if (tier === 'unrated' && score > 0) return false;
+    if (tier === 'library' && !item.radarr_id) return false;
+    if (tier === 'outside' && item.radarr_id) return false;
+
+    if (q) {
+      const hay = `${item.title || ''} ${item.year || ''} ${item.genres || ''} ${item.imdb_id || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => {
+    const ra = Number(a.user_rating || 0);
+    const rb = Number(b.user_rating || 0);
+    if (sort === 'recent') {
+      return (Date.parse(b.watched_at || '') || 0) - (Date.parse(a.watched_at || '') || 0) || b.id - a.id;
+    }
+    if (sort === 'rating-desc') {
+      return rb - ra || (Date.parse(b.watched_at || '') || 0) - (Date.parse(a.watched_at || '') || 0);
+    }
+    if (sort === 'rating-asc') {
+      const aVal = ra || 99;
+      const bVal = rb || 99;
+      return aVal - bVal || String(a.title).localeCompare(String(b.title));
+    }
+    if (sort === 'title-asc') {
+      return String(a.title || '').localeCompare(String(b.title || ''));
+    }
+    if (sort === 'year-desc') {
+      return (Number(b.year) || 0) - (Number(a.year) || 0) || String(a.title || '').localeCompare(String(b.title || ''));
+    }
+    return 0;
+  });
+
+  if (countEl) {
+    countEl.textContent =
+      filtered.length === state.tasteItems.length
+        ? `(${filtered.length} saved)`
+        : `(showing ${filtered.length} of ${state.tasteItems.length})`;
+  }
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="empty-state">${
+      state.tasteItems.length
+        ? 'No saved movies match your current filter.'
+        : 'No movies rated yet. Search for any movie above to add your first rating!'
+    }</div>`;
+    moreWrap?.classList.add('hidden');
+    return;
+  }
+
+  const visible = filtered.slice(0, state.ratingsDbLimit);
+  if (moreWrap) {
+    const remaining = filtered.length - visible.length;
+    moreWrap.classList.toggle('hidden', remaining <= 0);
+    const btn = $('#btn-ratings-show-more');
+    if (btn && remaining > 0) {
+      btn.textContent = `Show ${Math.min(remaining, 100)} more (${remaining} remaining)`;
+    }
+  }
+
+  listEl.innerHTML = visible
+    .map((item) => {
+      const opts = ['<option value="">Watched (no score)</option>']
+        .concat(
+          Array.from({ length: 10 }, (_, idx) => {
+            const v = 10 - idx;
+            return `<option value="${v}" ${Number(item.user_rating) === v ? 'selected' : ''}>★ ${v} / 10</option>`;
+          })
+        )
+        .join('');
+      const inLib = Boolean(item.radarr_id);
+      const radarrUrl = inLib ? getRadarrMovieUrl(item) : null;
+      const imdbUrl = getImdbUrl(item);
+      const dateStr = item.watched_at ? String(item.watched_at).slice(0, 10) : '';
+      const metaParts = [item.genres || null, dateStr ? `Saved ${dateStr}` : null, item.source === 'csv' ? 'CSV' : null].filter(Boolean);
+
+      return `
+        <div class="ratings-db-row" data-id="${item.id}">
+          <div class="ratings-db-main">
+            <div class="ratings-db-titleline">
+              ${
+                radarrUrl
+                  ? `<a class="radarr-link" href="${escapeHtml(radarrUrl)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(item.title)}</strong></a>`
+                  : `<a class="radarr-link" href="${escapeHtml(imdbUrl)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(item.title)}</strong></a>`
+              }
+              ${item.year ? `<span class="muted">(${item.year})</span>` : ''}
+              ${inLib ? '<span class="badge-library">In Library</span>' : '<span class="badge-outside">Outside Library</span>'}
+            </div>
+            ${metaParts.length ? `<div class="ratings-db-meta">${escapeHtml(metaParts.join(' · '))}</div>` : ''}
+          </div>
+          <div class="taste-row-controls">
+            <a class="btn btn-imdb btn-sm" href="${escapeHtml(imdbUrl)}" target="_blank" rel="noopener noreferrer">IMDb ↗</a>
+            <select class="db-rating-select" data-id="${item.id}" aria-label="Rating">${opts}</select>
+            <button type="button" class="btn btn-secondary btn-sm btn-db-del-taste" data-id="${item.id}" title="Remove from ratings DB">✕</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  $$('#ratings-db-list .db-rating-select').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      try {
+        await api(`/api/taste/${sel.dataset.id}`, {
+          method: 'PUT',
+          body: { userRating: sel.value ? Number(sel.value) : null }
+        });
+        showToast(sel.value ? `Updated rating to ${sel.value}/10` : 'Marked as watched (no score)');
+        await loadTasteHistory();
+      } catch (err) {
+        showToast(`Error: ${err.message}`);
+      }
+    });
+  });
+
+  $$('#ratings-db-list .btn-db-del-taste').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api(`/api/taste/${btn.dataset.id}`, { method: 'DELETE' });
+        showToast('Removed from ratings database');
+        await loadTasteHistory();
+      } catch (err) {
+        showToast(`Error: ${err.message}`);
+      }
+    });
+  });
+}
+
+async function runRatingsSearch(queryOverride = null, { browseUnrated = false } = {}) {
+  const input = $('#ratings-search-input');
+  const q = queryOverride !== null ? String(queryOverride).trim() : String(input?.value || '').trim();
+  state.ratingsSearchQuery = q;
+  state.ratingsBrowseUnrated = Boolean(browseUnrated);
+
+  $('#btn-ratings-clear')?.classList.toggle('hidden', !q && !browseUnrated);
+  const statusEl = $('#ratings-search-status');
+  const resultsEl = $('#ratings-search-results');
+
+  if (!q && !browseUnrated) {
+    state.ratingsSearchResults = [];
+    statusEl?.classList.add('hidden');
+    resultsEl?.classList.add('hidden');
+    if (resultsEl) resultsEl.innerHTML = '';
+    return;
+  }
+
+  if (statusEl) {
+    statusEl.classList.remove('hidden');
+    statusEl.textContent = browseUnrated
+      ? 'Loading unrated movies from your Radarr library…'
+      : state.ratingsScope === 'library'
+        ? `Searching your Radarr library for "${q}"…`
+        : `Searching Radarr library & TMDB for "${q}"…`;
+  }
+
+  try {
+    const scope = browseUnrated ? 'library' : state.ratingsScope;
+    const params = new URLSearchParams({
+      q,
+      scope,
+      unratedOnly: browseUnrated ? 'true' : 'false'
+    });
+    const res = await api(`/api/taste/search?${params.toString()}`);
+    if (state.ratingsSearchQuery !== q || state.ratingsBrowseUnrated !== Boolean(browseUnrated)) return;
+
+    state.ratingsSearchResults = res.items || [];
+    if (statusEl) {
+      const warnSuffix = res.lookupWarning ? ` · ⚠️ ${res.lookupWarning}` : '';
+      statusEl.textContent = browseUnrated
+        ? `Showing ${res.items.length} of ${res.total} unrated movies in your library (newest first)${warnSuffix}`
+        : res.total > res.items.length
+          ? `Showing top ${res.items.length} of ${res.total} matches${warnSuffix}`
+          : `${res.total} match${res.total === 1 ? '' : 'es'}${warnSuffix}`;
+    }
+    renderRatingsSearchResults();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Search failed: ${err.message}`;
+  }
+}
+
+function renderRatingsSearchResults() {
+  const resultsEl = $('#ratings-search-results');
+  if (!resultsEl) return;
+
+  if (!state.ratingsSearchQuery && !state.ratingsBrowseUnrated) {
+    resultsEl.classList.add('hidden');
+    resultsEl.innerHTML = '';
+    return;
+  }
+
+  resultsEl.classList.remove('hidden');
+  if (!state.ratingsSearchResults.length) {
+    resultsEl.innerHTML = `<div class="empty-state">No movies found. Try another title or click <strong>✏️ Add Manually</strong> above to save it directly.</div>`;
+    return;
+  }
+
+  resultsEl.innerHTML = state.ratingsSearchResults
+    .map((m, idx) => {
+      const imdbUrl = getImdbUrl(m);
+      const radarrUrl = m.inRadarr ? getRadarrMovieUrl(m) : null;
+      const titleUrl = radarrUrl || imdbUrl;
+      const imdbScore = m.imdbRating ? `★ IMDb ${Number(m.imdbRating).toFixed(1)}` : m.rating ? `★ ${Number(m.rating).toFixed(1)}` : '';
+      const subParts = [m.year || null, m.runtime ? formatRuntime(m.runtime) : null, imdbScore || null].filter(Boolean);
+      const locBadge = m.inLibrary
+        ? '<span class="badge-library">In Library</span>'
+        : m.inRadarr
+          ? '<span class="mini-tag">In Radarr</span>'
+          : '<span class="badge-outside">Not in Library</span>';
+      const userBadge = m.userRating
+        ? `<span class="badge-user-rating">★ ${m.userRating}/10</span>`
+        : m.watched
+          ? '<span class="badge-user-rating">✓ Watched</span>'
+          : '';
+
+      const scoreBtns = Array.from({ length: 10 }, (_, i) => {
+        const s = i + 1;
+        const activeCls = Number(m.userRating) === s ? 'active' : '';
+        return `<button type="button" class="rate-btn btn-search-rate ${activeCls}" data-idx="${idx}" data-score="${s}">${s}</button>`;
+      }).join('');
+
+      const watchedActive = m.watched && !m.userRating ? 'active' : '';
+
+      return `
+        <article class="rate-card ${m.watched ? 'is-rated' : ''}" data-idx="${idx}">
+          <div class="rate-card-top">
+            ${m.posterUrl ? `<img class="rate-poster" src="${escapeHtml(m.posterUrl)}" alt="" loading="lazy" />` : `<div class="rate-poster"></div>`}
+            <div class="rate-card-info">
+              <h3 class="rate-card-title">
+                <a class="radarr-link" href="${escapeHtml(titleUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(m.title)}</a>
+                ${locBadge}
+                ${userBadge}
+              </h3>
+              <div class="movie-sub">${escapeHtml(subParts.join(' · '))}</div>
+              ${m.genres?.length ? `<div class="movie-sub">${escapeHtml(m.genres.join(', '))}</div>` : ''}
+              ${m.overview ? `<p class="rate-card-overview">${escapeHtml(m.overview)}</p>` : ''}
+            </div>
+          </div>
+          <div class="rate-strip">
+            ${scoreBtns}
+            <div class="rate-strip-actions">
+              <button type="button" class="rate-btn btn-search-rate ${watchedActive}" data-idx="${idx}" data-score="" title="Mark watched without a score">Watched</button>
+              ${m.tasteId ? `<button type="button" class="rate-btn rate-btn-clear btn-search-unrate" data-idx="${idx}" data-taste-id="${m.tasteId}" title="Remove from ratings DB">✕</button>` : ''}
+              <a class="btn btn-imdb btn-sm" href="${escapeHtml(imdbUrl)}" target="_blank" rel="noopener noreferrer">IMDb ↗</a>
+            </div>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+
+  $$('#ratings-search-results .btn-search-rate').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const idx = Number(btn.dataset.idx);
+      const m = state.ratingsSearchResults[idx];
+      if (!m) return;
+      const score = btn.dataset.score ? Number(btn.dataset.score) : null;
+      btn.disabled = true;
+      try {
+        const res = await api('/api/taste', {
+          method: 'POST',
+          body: {
+            radarrId: m.radarrId || null,
+            tmdbId: m.tmdbId || null,
+            imdbId: m.imdbId || null,
+            title: m.title,
+            year: m.year || null,
+            genres: (m.genres || []).join(', '),
+            userRating: score,
+            explicitRating: true
+          }
+        });
+        m.tasteId = res.item?.id || m.tasteId;
+        m.userRating = score;
+        m.watched = true;
+        showToast(score ? `Saved "${m.title}" — ${score}/10` : `Marked "${m.title}" as watched`);
+        await loadTasteHistory();
+      } catch (err) {
+        showToast(`Failed to save rating: ${err.message}`);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  $$('#ratings-search-results .btn-search-unrate').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const idx = Number(btn.dataset.idx);
+      const m = state.ratingsSearchResults[idx];
+      const tasteId = btn.dataset.tasteId;
+      if (!tasteId) return;
+      btn.disabled = true;
+      try {
+        await api(`/api/taste/${tasteId}`, { method: 'DELETE' });
+        if (m) {
+          m.tasteId = null;
+          m.userRating = null;
+          m.watched = false;
+        }
+        showToast(`Removed "${m?.title || 'movie'}" from ratings DB`);
+        await loadTasteHistory();
+      } catch (err) {
+        showToast(`Error: ${err.message}`);
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+// My Ratings tab event bindings
+$('#ratings-search-input')?.addEventListener('input', (e) => {
+  clearTimeout(state.ratingsSearchTimer);
+  const val = e.target.value;
+  if (!val.trim()) {
+    runRatingsSearch('', { browseUnrated: false });
+    return;
+  }
+  const delay = state.ratingsScope === 'library' ? 200 : 380;
+  state.ratingsSearchTimer = setTimeout(() => runRatingsSearch(val, { browseUnrated: false }), delay);
+});
+
+$('#ratings-search-input')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    clearTimeout(state.ratingsSearchTimer);
+    runRatingsSearch(e.target.value, { browseUnrated: false });
+  }
+});
+
+$('#btn-ratings-search')?.addEventListener('click', () => {
+  clearTimeout(state.ratingsSearchTimer);
+  runRatingsSearch($('#ratings-search-input')?.value || '', { browseUnrated: false });
+});
+
+$('#btn-ratings-clear')?.addEventListener('click', () => {
+  const input = $('#ratings-search-input');
+  if (input) input.value = '';
+  runRatingsSearch('', { browseUnrated: false });
+});
+
+$$('#ratings-scope-chips .chip').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    $$('#ratings-scope-chips .chip').forEach((c) => c.classList.remove('active'));
+    btn.classList.add('active');
+    state.ratingsScope = btn.dataset.scope;
+    const q = $('#ratings-search-input')?.value?.trim() || '';
+    if (q) {
+      runRatingsSearch(q, { browseUnrated: false });
+    } else if (state.ratingsScope === 'library' && state.ratingsBrowseUnrated) {
+      runRatingsSearch('', { browseUnrated: true });
+    }
+  });
+});
+
+$('#btn-browse-unrated')?.addEventListener('click', () => {
+  state.ratingsScope = 'library';
+  $$('#ratings-scope-chips .chip').forEach((c) => c.classList.toggle('active', c.dataset.scope === 'library'));
+  const input = $('#ratings-search-input');
+  if (input) input.value = '';
+  runRatingsSearch('', { browseUnrated: true });
+});
+
+$('#btn-toggle-manual-rate')?.addEventListener('click', () => {
+  const box = $('#manual-rate-box');
+  box?.classList.toggle('hidden');
+  if (box && !box.classList.contains('hidden')) {
+    const q = $('#ratings-search-input')?.value?.trim();
+    const titleEl = $('#manual-title');
+    if (titleEl && q && !titleEl.value) titleEl.value = q;
+    titleEl?.focus();
+  }
+});
+
+$('#btn-close-manual-rate')?.addEventListener('click', () => {
+  $('#manual-rate-box')?.classList.add('hidden');
+});
+
+$('#manual-rate-box')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const title = $('#manual-title')?.value.trim();
+  if (!title) return;
+  const yearVal = $('#manual-year')?.value.trim();
+  const genres = $('#manual-genres')?.value.trim() || '';
+  const ratingVal = $('#manual-rating')?.value;
+  const score = ratingVal ? Number(ratingVal) : null;
+
+  try {
+    await api('/api/taste', {
+      method: 'POST',
+      body: {
+        title,
+        year: yearVal ? Number(yearVal) : null,
+        genres,
+        userRating: score,
+        explicitRating: true,
+        source: 'manual'
+      }
+    });
+    showToast(score ? `Saved "${title}" (${score}/10) to ratings DB` : `Saved "${title}" as watched`);
+    $('#manual-title').value = '';
+    $('#manual-year').value = '';
+    $('#manual-genres').value = '';
+    await loadTasteHistory();
+  } catch (err) {
+    showToast(`Failed to save: ${err.message}`);
+  }
+});
+
+$('#ratings-db-filter')?.addEventListener('input', (e) => {
+  state.ratingsDbFilterText = e.target.value;
+  state.ratingsDbLimit = 100;
+  renderRatingsDbList();
+});
+
+$('#ratings-db-sort')?.addEventListener('change', (e) => {
+  state.ratingsDbSort = e.target.value;
+  renderRatingsDbList();
+});
+
+$$('#ratings-db-chips .chip').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    $$('#ratings-db-chips .chip').forEach((c) => c.classList.remove('active'));
+    btn.classList.add('active');
+    state.ratingsDbTier = btn.dataset.filter;
+    state.ratingsDbLimit = 100;
+    renderRatingsDbList();
+  });
+});
+
+$('#btn-ratings-show-more')?.addEventListener('click', () => {
+  state.ratingsDbLimit += 100;
+  renderRatingsDbList();
+});
+
+$('#btn-toggle-ratings-csv')?.addEventListener('click', () => {
+  $('#ratings-csv-box')?.classList.toggle('hidden');
+});
+
+$('#btn-ratings-import-csv')?.addEventListener('click', async () => {
+  const file = $('#ratings-csv-file')?.files[0];
+  const out = $('#ratings-csv-status');
+  if (!file) {
+    if (out) out.textContent = 'Choose a CSV file first.';
+    return;
+  }
+  if (out) out.textContent = 'Importing…';
+  try {
+    const content = await file.text();
+    const res = await api('/api/taste/import-csv', { method: 'POST', body: { content } });
+    if (out) out.textContent = `Imported ${res.imported} movies (${res.ratedImported} with ratings, ${res.matchedInRadarr} matched in Radarr).`;
+    showToast(`Imported ${res.imported} movies into your Ratings DB`);
+    await loadTasteHistory();
+  } catch (err) {
+    if (out) out.textContent = `Import failed: ${err.message}`;
+  }
+});
+
+$('#btn-export-ratings-csv')?.addEventListener('click', () => {
+  if (!state.tasteItems.length) {
+    showToast('No ratings to export yet');
+    return;
+  }
+  const csvEsc = (v) => {
+    const s = String(v ?? '');
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const header = ['Title', 'Year', 'Rating', 'IMDb ID', 'Genres', 'Date Rated', 'In Radarr'];
+  const rows = state.tasteItems.map((i) => [
+    i.title,
+    i.year || '',
+    i.user_rating || '',
+    i.imdb_id || '',
+    i.genres || '',
+    i.watched_at ? String(i.watched_at).slice(0, 10) : '',
+    i.radarr_id ? 'Yes' : 'No'
+  ]);
+  const csv = [header, ...rows].map((r) => r.map(csvEsc).join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `movie-concierge-ratings-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showToast(`Exported ${state.tasteItems.length} movies to CSV`);
+});
 
 function toggleProviderBox() {
   const isGemini = $('#set-llm_provider').value === 'gemini';
@@ -1168,6 +1762,18 @@ function renderVerdicts() {
         fileName || sizeStr
           ? `<div class="file-meta" title="${escapeHtml(fileName || sizeStr)}"><span class="file-name">📄 ${escapeHtml(fileName || 'File')}</span>${sizeStr ? `<span class="file-size">${escapeHtml(sizeStr)}</span>` : ''}</div>`
           : '';
+      const tasteMatch = findTasteEntryForMovie(v);
+      const rateBtnLabel = tasteMatch?.user_rating
+        ? `★ ${tasteMatch.user_rating}/10`
+        : tasteMatch
+          ? '✓ Watched'
+          : '★ Rate';
+      const rateBtnCls = tasteMatch ? 'btn-rated-pill' : 'btn-secondary';
+      const trackerScoreBtns = Array.from({ length: 10 }, (_, i) => {
+        const s = i + 1;
+        const activeCls = Number(tasteMatch?.user_rating) === s ? 'active' : '';
+        return `<button type="button" class="rate-btn btn-tracker-rate-score ${activeCls}" data-id="${v.radarr_id}" data-score="${s}">${s}</button>`;
+      }).join('');
 
       return `
         <div class="verdict-card ${cardTone} ${isSelected ? 'selected' : ''}" data-id="${v.radarr_id}" data-radarr-url="${escapeHtml(radarrUrl)}" title="Click to open in Radarr">
@@ -1191,10 +1797,17 @@ function renderVerdicts() {
               <span class="mini-tag ${verdictBadgeCls}">${escapeHtml(verdictText)}</span>
               <span class="mini-tag">${escapeHtml(sourceLabel)}</span>
               ${!isUntracked ? `<span class="mini-tag">${v.synced_to_radarr ? '✓ Synced' : '⏳ Pending sync'}</span>` : ''}
+              <button type="button" class="btn ${rateBtnCls} btn-sm btn-tracker-open-rate" data-id="${v.radarr_id}" title="Add or update your 1–10 rating">${rateBtnLabel}</button>
               <a class="btn btn-imdb btn-sm" href="${escapeHtml(imdbUrl)}" target="_blank" rel="noopener noreferrer">IMDb ↗</a>
               <button type="button" class="btn btn-secondary btn-sm btn-override" data-id="${v.radarr_id}" data-verdict="${otherVerdict}">${otherLabel}</button>
               <button type="button" class="btn btn-secondary btn-sm btn-recheck" data-id="${v.radarr_id}">↻ ${isUntracked ? 'Scan' : 'Re-check'}</button>
             </div>
+          </div>
+          <div class="verdict-rate-popover hidden" data-tracker-rate-id="${v.radarr_id}">
+            <span class="small muted" style="margin-right:4px;">Your rating:</span>
+            ${trackerScoreBtns}
+            <button type="button" class="rate-btn btn-tracker-rate-score ${tasteMatch && !tasteMatch.user_rating ? 'active' : ''}" data-id="${v.radarr_id}" data-score="">Watched (no score)</button>
+            ${tasteMatch ? `<button type="button" class="rate-btn rate-btn-clear btn-tracker-unrate" data-taste-id="${tasteMatch.id}">✕ Remove</button>` : ''}
           </div>
           <p class="verdict-reason">${escapeHtml(v.reason)}</p>
           ${linksHtml ? `<div class="evidence-links">${linksHtml}</div>` : ''}
@@ -1205,9 +1818,60 @@ function renderVerdicts() {
 
   $$('#tracker-list .verdict-card').forEach((card) => {
     card.addEventListener('click', (e) => {
-      if (e.target.closest('a, button, input, label, .select-wrap')) return;
+      if (e.target.closest('a, button, input, label, .select-wrap, .verdict-rate-popover')) return;
       const url = card.dataset.radarrUrl;
       if (url) window.open(url, '_blank', 'noopener,noreferrer');
+    });
+  });
+
+  const trackerItemById = new Map(filtered.map((item) => [Number(item.radarr_id), item]));
+
+  $$('.btn-tracker-open-rate').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const box = document.querySelector(`.verdict-rate-popover[data-tracker-rate-id="${btn.dataset.id}"]`);
+      if (box) box.classList.toggle('hidden');
+    });
+  });
+
+  $$('.btn-tracker-rate-score').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const item = trackerItemById.get(Number(btn.dataset.id));
+      if (!item) return;
+      const score = btn.dataset.score ? Number(btn.dataset.score) : null;
+      btn.disabled = true;
+      try {
+        await api('/api/taste', {
+          method: 'POST',
+          body: {
+            radarrId: item.radarr_id,
+            tmdbId: item.tmdb_id || null,
+            imdbId: item.imdb_id || null,
+            title: item.title,
+            year: item.year || null,
+            userRating: score,
+            explicitRating: true
+          }
+        });
+        showToast(score ? `Rated "${item.title}" ${score}/10` : `Marked "${item.title}" as watched`);
+        await loadTasteHistory();
+      } catch (err) {
+        showToast(`Failed to save rating: ${err.message}`);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  $$('.btn-tracker-unrate').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await api(`/api/taste/${btn.dataset.tasteId}`, { method: 'DELETE' });
+        showToast('Removed from ratings database');
+        await loadTasteHistory();
+      } catch (err) {
+        showToast(`Error: ${err.message}`);
+        btn.disabled = false;
+      }
     });
   });
 

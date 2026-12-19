@@ -104,6 +104,10 @@ body {
   padding: 1px 7px;
   border-radius: 999px;
 }
+.badge-gold {
+  background: var(--primary);
+  color: #111;
+}
 
 .container {
   max-width: 1240px;
@@ -405,6 +409,19 @@ input[type="text"], input[type="password"], input[type="number"], select {
   border-color: var(--primary);
   color: #fde68a;
   background: rgba(245, 158, 11, 0.16);
+}
+.rate-btn.active {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #111;
+}
+.rate-btn-clear {
+  color: var(--muted);
+}
+.rate-btn-clear:hover {
+  border-color: var(--danger);
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.14);
 }
 
 .movie-top {
@@ -761,6 +778,190 @@ input[type="text"], input[type="password"], input[type="number"], select {
 .muted { color: var(--muted); }
 .small { font-size: 0.8rem; }
 .hidden { display: none !important; }
+
+/* My Ratings Tab */
+.manual-rate-form {
+  margin-top: 12px;
+}
+.manual-rate-grid {
+  display: grid;
+  grid-template-columns: 2fr 0.7fr 1.3fr 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+@media (max-width: 820px) {
+  .manual-rate-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+  .manual-rate-grid button[type="submit"] {
+    grid-column: 1 / -1;
+  }
+}
+
+.rate-search-grid {
+  margin-top: 14px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+  gap: 12px;
+}
+@media (max-width: 520px) {
+  .rate-search-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.rate-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  transition: border-color 0.15s ease;
+}
+.rate-card:hover {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.rate-card.is-rated {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.05), rgba(13, 17, 23, 0.95));
+}
+.rate-card-top {
+  display: flex;
+  gap: 12px;
+  padding: 12px;
+}
+.rate-poster {
+  width: 62px;
+  height: 93px;
+  object-fit: cover;
+  border-radius: 6px;
+  background: var(--surface-2);
+  flex-shrink: 0;
+}
+.rate-card-info {
+  flex: 1;
+  min-width: 0;
+}
+.rate-card-title {
+  margin: 0 0 3px;
+  font-size: 0.96rem;
+  line-height: 1.25;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rate-card-overview {
+  margin: 5px 0 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.badge-outside {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(168, 85, 247, 0.18);
+  color: #d8b4fe;
+  border: 1px solid rgba(168, 85, 247, 0.45);
+}
+.badge-user-rating {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+}
+.rate-strip {
+  padding: 9px 12px;
+  border-top: 1px solid var(--border);
+  background: rgba(22, 27, 34, 0.7);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.rate-strip-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ratings-db-toolbar {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.ratings-sort-select {
+  width: auto !important;
+  min-width: 210px;
+}
+.ratings-db-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ratings-db-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.88rem;
+  flex-wrap: wrap;
+}
+.ratings-db-row:hover {
+  border-color: rgba(245, 158, 11, 0.35);
+}
+.ratings-db-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.ratings-db-titleline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ratings-db-meta {
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.verdict-rate-popover {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.06);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.btn-rated-pill {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.5);
+}
+.btn-rated-pill:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.3);
+}
 
 .toast {
   position: fixed;

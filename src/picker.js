@@ -345,9 +345,14 @@ async function getRecommendations(params = {}) {
   const settings = db.getSettings();
   const movies = await radarr.getMovies(settings.radarr_url, settings.radarr_api_key, false);
   const watchedRows = db.getWatchedIds();
-  const watchedSet = new Set(watchedRows.map((r) => r.radarr_id));
+  const tasteRows = db.getTasteHistory();
+  const watchedMatcher = buildWatchedMatcher(watchedRows, tasteRows);
+  const watchedSet = watchedMatcher.radarrIds;
+  const hideWatched = params.hideWatched !== false;
 
-  const pool = filterMovies(movies, params, watchedSet, settings);
+  const pool = filterMovies(movies, params, watchedSet, settings).filter((m) =>
+    hideWatched ? !watchedMatcher.isWatched(m) : true
+  );
   const count = Math.min(Math.max(Number(params.count || 5), 1), 10);
   const mood = String(params.mood || '').trim();
 
