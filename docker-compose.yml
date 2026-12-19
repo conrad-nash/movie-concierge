@@ -12,3 +12,6 @@ services:
     environment:
       - PORT=8787
       - DATA_DIR=/data
+    labels:
+      - "net.unraid.docker.webui=http://[IP]:[PORT:8787]/"
+      - "net.unraid.docker.icon=https://raw.githubusercontent.com/conrad-nash/movie-concierge/main/public/favicon.svg"
